@@ -89,4 +89,5 @@ ISC
 - **Push to Spotify** is a button on a saved playlist; nothing is pushed automatically.
 - **LLM**: everything goes through `llm.js`. `LLM_BACKEND=claude-cli` (default, `claude -p`,
   `LLM_MODEL=haiku`), `anthropic` (needs `ANTHROPIC_API_KEY`), `fake` (tests). Calls are logged in `llm_calls`.
-- Tests: `npm test` (synthetic fixture, in-memory DB). Browser check: `uv run tests/browser_verify.py notes|ask|auto`.
+- Tests: `npm test` (synthetic fixture, in-memory DB). Browser check: `uv run tests/browser_verify.py notes|ask|auto`. Add `--width 390` for the phone layout. Screenshots of every view (phone and laptop, light and dark, no Claude call, read-only): `uv run tests/ui_screenshots.py`.
+- Interface (2026-12-11, `feature/ui-1211`): plain HTML/CSS/JS, no icon font, no CDN. Five sections (Library, Ask, Automatic, Playlists, Spotify); a bottom bar on narrow screens; Auto/Light/Dark theme. Colours are tokens at the top of `public/styles.css`.

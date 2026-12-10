@@ -23,6 +23,7 @@ from playwright.sync_api import sync_playwright, expect
 ap = argparse.ArgumentParser()
 ap.add_argument("feature", choices=["notes", "ask", "auto"])
 ap.add_argument("--base", default="http://localhost:51922")
+ap.add_argument("--width", type=int, default=1400, help="viewport width; 390 checks the phone layout")
 ap.add_argument("--out", default=str(pathlib.Path.home() / "Programs/lanes/overnight-1211/songs"))
 a = ap.parse_args()
 out = pathlib.Path(a.out)
@@ -30,7 +31,7 @@ out.mkdir(parents=True, exist_ok=True)
 
 
 def shot(page, name, what, locator=None):
-    p = out / f"{name}.png"
+    p = out / f"{name}{'' if a.width >= 700 else '-phone'}.png"
     page.evaluate("document.getElementById('archive-section').scrollIntoView()")
     (locator or page).screenshot(path=str(p))
     meta = PngInfo()
@@ -47,7 +48,7 @@ with sync_playwright() as pw:
     shells = sorted(glob.glob(str(pathlib.Path.home() / ".cache/ms-playwright/chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell")))
     exe = os.environ.get("BROWSER_EXE") or (shells[-1] if shells else None)
     b = pw.chromium.launch(executable_path=exe) if exe else pw.chromium.launch()
-    page = b.new_page(viewport={"width": 1400, "height": 1000})
+    page = b.new_page(viewport={"width": a.width, "height": 1000 if a.width >= 700 else 844})
     errors = []
     page.on("pageerror", lambda e: errors.append(str(e)))
     page.goto(a.base + "/")
@@ -57,8 +58,13 @@ with sync_playwright() as pw:
         row = page.locator(".lib-row", has_text="Rasputin").first
         row.click()
         form = page.locator("#note-form")
-        text = "[verification note, overnight lane] the chorus kicks in here"
+        text = "[verification note, overnight lane] the chorus kicks in here" + " and it keeps going" * 14
+        assert len(text) >= 300  # typed text is sacred: a long draft must survive
         form.locator("textarea").fill(text)
+        bar = form.locator(".trackline-bar")   # tapping the track line picks the moment
+        bar.click(position={"x": bar.bounding_box()["width"] / 2, "y": 22})
+        expect(form.locator("input[name=pos]")).to_have_value("1:50")  # Rasputin is 3:40; the middle is 1:50
+        print("tap on the track line set the moment: OK")
         form.locator("input[name=pos]").fill("0:45")
         page.reload()  # typed, not saved: must survive a refresh
         form = page.locator("#note-form")
@@ -84,9 +90,16 @@ with sync_playwright() as pw:
         page.click(".archive-tab[data-atab=ask]")
         page.fill("#ask-prompt", "upbeat songs to dance to in the kitchen, no slow ones")
         page.fill("#ask-max", "8")
+        page.reload()  # typed prompt, not sent: must survive a refresh
+        expect(page.locator("#ask-prompt")).to_have_value("upbeat songs to dance to in the kitchen, no slow ones", timeout=5000)
+        expect(page.locator("#ask-max")).to_have_value("8")
+        print("prompt draft survived reload: OK")
+        assert page.locator("#ask-result .push-btn").count() == 0
         page.click("#ask-btn")
         expect(page.locator("#ask-result .playlist")).to_be_visible(timeout=90000)
         print("status:", page.inner_text("#ask-status"))
+        expect(page.locator("#ask-prompt")).to_have_value("upbeat songs to dance to in the kitchen, no slow ones")  # kept after the answer
+        expect(page.locator("#ask-result .push-btn")).to_be_visible()  # offered, never pressed here
         print(page.inner_text("#ask-result")[:800])
         shot(page, "feature1-prompt-playlist", "Ask for a Playlist")
 

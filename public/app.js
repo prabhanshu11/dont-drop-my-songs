@@ -75,7 +75,6 @@ document.addEventListener('DOMContentLoaded', () => {
       errorMessage = `Authentication error: ${error}`;
     }
     
-    alert(errorMessage);
     console.error('Authentication error:', error);
     
     // Add error message to the page
@@ -145,7 +144,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // Display user profile
   function displayUserProfile(user) {
-    const profileImage = user.images && user.images.length > 0 ? user.images[0].url : 'https://via.placeholder.com/40';
+    const profileImage = user.images && user.images.length > 0 ? user.images[0].url : 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==';
     const displayName = user.display_name || 'Spotify User';
     
     userInfo.innerHTML = `
@@ -188,6 +187,8 @@ document.addEventListener('DOMContentLoaded', () => {
       // Create tab
       const tab = document.createElement('div');
       tab.className = 'tab';
+      tab.setAttribute('role', 'button');
+      tab.tabIndex = 0;
       tab.dataset.tab = `snapshot-${snapshot.id}`;
       tab.dataset.snapshotId = snapshot.id;
       tab.textContent = `${formatDate(snapshot.date)} (${snapshot.total_tracks})`;
@@ -284,7 +285,7 @@ document.addEventListener('DOMContentLoaded', () => {
         <div class="track-item">
           <div class="track-number">${index + 1}</div>
           <div class="track-info">
-            <img src="${track.album_image || 'https://via.placeholder.com/40'}" alt="${track.album}" class="track-image">
+            <img src="${track.album_image || 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw=='}" alt="${track.album}" class="track-image">
             <div class="track-details">
               <div class="track-name">${track.name}</div>
               <div class="track-artist">${track.artist}</div>
@@ -294,11 +295,11 @@ document.addEventListener('DOMContentLoaded', () => {
           <div class="track-date-added">${formatDate(track.added_at)}</div>
           <div class="track-actions">
             <a href="${track.spotify_url}" target="_blank" class="track-action-btn" title="Open in Spotify">
-              <i class="fab fa-spotify"></i>
+              Open
             </a>
             ${track.preview_url ? `
-              <button class="track-action-btn play-preview" title="Play Preview" data-preview-url="${track.preview_url}" data-track-name="${track.name}" data-artist-name="${track.artist}" data-image-url="${track.album_image || 'https://via.placeholder.com/40'}">
-                <i class="fas fa-play"></i>
+              <button class="track-action-btn play-preview" title="Play Preview" data-preview-url="${track.preview_url}" data-track-name="${track.name}" data-artist-name="${track.artist}" data-image-url="${track.album_image || 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw=='}">
+                Play
               </button>
             ` : ''}
           </div>
@@ -421,7 +422,7 @@ document.addEventListener('DOMContentLoaded', () => {
     
     const tracksHTML = filteredTracks.map((item, index) => {
       const track = item.track;
-      const albumImage = track.album.images.length > 0 ? track.album.images[0].url : 'https://via.placeholder.com/40';
+      const albumImage = track.album.images.length > 0 ? track.album.images[0].url : 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==';
       const artistNames = track.artists.map(artist => artist.name).join(', ');
       
       return `
@@ -438,11 +439,11 @@ document.addEventListener('DOMContentLoaded', () => {
           <div class="track-date-added">${formatDate(item.added_at)}</div>
           <div class="track-actions">
             <a href="${track.external_urls.spotify}" target="_blank" class="track-action-btn" title="Open in Spotify">
-              <i class="fab fa-spotify"></i>
+              Open
             </a>
             ${track.preview_url ? `
               <button class="track-action-btn play-preview" title="Play Preview" data-preview-url="${track.preview_url}" data-track-name="${track.name}" data-artist-name="${artistNames}" data-image-url="${albumImage}">
-                <i class="fas fa-play"></i>
+                Play
               </button>
             ` : ''}
           </div>
@@ -480,19 +481,19 @@ document.addEventListener('DOMContentLoaded', () => {
     
     // Update button icon
     document.querySelectorAll('.play-preview').forEach(btn => {
-      btn.innerHTML = '<i class="fas fa-play"></i>';
+      btn.innerHTML = 'Play';
     });
-    button.innerHTML = '<i class="fas fa-pause"></i>';
+    button.innerHTML = 'Pause';
     
     // Add event listener to audio element
     audioElement.addEventListener('ended', () => {
-      button.innerHTML = '<i class="fas fa-play"></i>';
+      button.innerHTML = 'Play';
     });
     
     // Add event listener to audio element for pause
     audioElement.addEventListener('pause', () => {
       document.querySelectorAll('.play-preview').forEach(btn => {
-        btn.innerHTML = '<i class="fas fa-play"></i>';
+        btn.innerHTML = 'Play';
       });
     });
   }

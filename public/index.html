@@ -2,141 +2,164 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
   <title>Don't Drop My Songs</title>
+  <script>
+    // Theme before first paint: auto (system) unless he picked light or dark.
+    (function () {
+      var t = null;
+      try { t = localStorage.getItem('ddms-theme'); } catch (e) {}
+      if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t;
+    })();
+  </script>
   <link rel="stylesheet" href="styles.css">
-  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css">
 </head>
 <body>
-  <div class="container">
-    <header>
-      <div class="logo-container">
-        <div class="logo">
-          <i class="fas fa-music"></i>
-          <h1>Don't Drop My Songs</h1>
-        </div>
-        <div id="user-profile" class="hidden">
-          <div id="user-info"></div>
-        </div>
-      </div>
-      <div class="stats-bar">
-        <div id="total-tracks">Total Tracks: <span>0</span></div>
-        <div id="last-updated">Last Updated: <span>Never</span></div>
+  <div class="page">
+    <header class="top">
+      <h1 class="wordmark">Don't Drop My Songs</h1>
+      <div class="theme-toggle" role="group" aria-label="Colour theme">
+        <button type="button" data-theme-set="auto">Auto</button>
+        <button type="button" data-theme-set="light">Light</button>
+        <button type="button" data-theme-set="dark">Dark</button>
       </div>
     </header>
 
-    <main>
-      <div id="login-section">
-        <div class="login-container">
-          <h2>Welcome to Your Spotify Library Archive</h2>
-          <p>Connect with your Spotify account to see your liked tracks and keep track of your collection over time.</p>
-          <a href="/login" class="login-btn">Login with Spotify</a>
+    <nav class="sections" aria-label="Sections">
+      <button type="button" class="archive-tab active" data-atab="library">Library <span id="lib-count" class="count">0</span></button>
+      <button type="button" class="archive-tab" data-atab="ask">Ask</button>
+      <button type="button" class="archive-tab" data-atab="auto">Automatic</button>
+      <button type="button" class="archive-tab" data-atab="saved">Playlists</button>
+      <button type="button" class="archive-tab" data-atab="spotify">Spotify</button>
+    </nav>
+
+    <main id="archive-section">
+      <!-- Library: every song the archive has kept, with or without a Spotify login. -->
+      <section class="atab-content active" id="atab-library">
+        <p id="listening-banner" class="ledger-line"></p>
+        <div class="lib-tools">
+          <input type="search" id="lib-search" aria-label="Search kept songs" placeholder="Search title, artist, album" autocomplete="off">
+          <div class="chips" role="group" aria-label="Show">
+            <button type="button" class="chip" data-filter="all" aria-pressed="true">All</button>
+            <button type="button" class="chip" data-filter="notes" aria-pressed="false">With notes <span id="count-notes" class="count">0</span></button>
+            <button type="button" class="chip" data-filter="removed" aria-pressed="false">Removed from Spotify <span id="count-removed" class="count">0</span></button>
+          </div>
         </div>
-      </div>
-
-      <div id="tracks-section" class="hidden">
-        <div class="tabs-container">
-          <div class="tabs-header">
-            <div class="tab active" data-tab="current">Current Library</div>
-            <div id="snapshots-tab-container"></div>
-          </div>
-          
-          <div class="tab-content active" id="current-tab">
-            <div class="controls">
-              <div class="search-container">
-                <input type="text" id="search-input" placeholder="Search tracks...">
-                <button id="search-btn"><i class="fas fa-search"></i></button>
-              </div>
-              <div class="sort-container">
-                <label for="sort-select">Sort by:</label>
-                <select id="sort-select">
-                  <option value="date-desc">Date Added (Newest)</option>
-                  <option value="date-asc">Date Added (Oldest)</option>
-                  <option value="name-asc">Name (A-Z)</option>
-                  <option value="name-desc">Name (Z-A)</option>
-                  <option value="artist-asc">Artist (A-Z)</option>
-                  <option value="artist-desc">Artist (Z-A)</option>
-                </select>
-              </div>
-            </div>
-            
-            <div class="tracks-list-header">
-              <div class="track-number">#</div>
-              <div class="track-info-header">TRACK</div>
-              <div class="track-album">ALBUM</div>
-              <div class="track-date-added">DATE ADDED</div>
-              <div class="track-actions"></div>
-            </div>
-            
-            <div id="tracks-container"></div>
-            <div id="loading" class="hidden">
-              <div class="spinner"></div>
-              <p>Loading your tracks...</p>
-            </div>
-          </div>
-          
-          <div id="snapshot-tabs-content"></div>
+        <div class="lib-layout">
+          <div id="lib-list" aria-live="polite"></div>
+          <aside id="song-panel" class="idle" aria-label="Song"></aside>
         </div>
-      </div>
+      </section>
 
-      <!-- Archive: works without logging in; reads the local DB (library, listening history,
-           notes, playlists). Added 2026-12-11. -->
-      <section id="archive-section">
-        <div class="tabs-container">
-          <div class="tabs-header">
-            <div class="tab archive-tab active" data-atab="library">Saved Library <span id="lib-count" class="pill">0</span></div>
-            <div class="tab archive-tab" data-atab="ask">Ask for a Playlist</div>
-            <div class="tab archive-tab" data-atab="auto">Auto Playlists</div>
-            <div class="tab archive-tab" data-atab="saved">Saved Playlists</div>
-          </div>
-          <div id="listening-banner" class="banner"></div>
-
-          <div class="atab-content active" id="atab-library">
-            <div class="controls">
-              <div class="search-container"><input type="text" id="lib-search" placeholder="Search saved songs..."></div>
+      <section class="atab-content" id="atab-ask">
+        <div class="ask-box">
+          <label for="ask-prompt" class="field-label">What do you want to hear?</label>
+          <textarea id="ask-prompt" rows="4" placeholder="songs for a late-night drive, nothing sad"></textarea>
+          <p class="hint">Picked from your kept songs only, using your notes and when you play them.</p>
+          <div class="row">
+            <div class="stepper">
+              <label for="ask-max">Up to</label>
+              <button type="button" class="step" data-step="-5" aria-label="Five fewer songs">-</button>
+              <input type="number" id="ask-max" value="15" min="1" max="100" inputmode="numeric">
+              <button type="button" class="step" data-step="5" aria-label="Five more songs">+</button>
+              <span>songs</span>
             </div>
-            <div class="lib-layout">
-              <div id="lib-list"></div>
-              <aside id="song-panel" class="hidden"></aside>
+            <button id="ask-btn" class="btn btn-primary" type="button">Make playlist</button>
+          </div>
+          <p id="ask-status" class="status" role="status"></p>
+        </div>
+        <div id="ask-result"></div>
+      </section>
+
+      <section class="atab-content" id="atab-auto">
+        <p class="hint">Groups come from <b>when</b> you listen: part of day, sittings, songs played together. They are worked out the same way every time. Claude only gives them names.</p>
+        <div id="auto-summary" class="ledger-line"></div>
+        <div class="row">
+          <button id="auto-btn" class="btn btn-primary" type="button">Name and save as playlists</button>
+          <span id="auto-status" class="status" role="status"></span>
+        </div>
+        <div id="auto-clusters" class="card-grid"></div>
+      </section>
+
+      <section class="atab-content" id="atab-saved">
+        <div id="saved-list"></div>
+      </section>
+
+      <section class="atab-content" id="atab-spotify">
+        <div id="login-section">
+          <div class="login-container empty">
+            <h2>Not connected to Spotify</h2>
+            <p>Connecting lets the archive take snapshots of your liked songs, so a song that later disappears from Spotify stays here. Push to Spotify needs it too.</p>
+            <p>Plays from the Spotify app on this laptop are recorded without it.</p>
+            <a href="/login" class="btn btn-primary login-btn">Login with Spotify</a>
+            <p id="spotify-stored" class="hint"></p>
+          </div>
+        </div>
+
+        <div id="tracks-section" class="hidden">
+          <div class="spotify-head">
+            <div id="user-profile" class="hidden"><div id="user-info"></div></div>
+            <div class="stats-bar">
+              <div id="total-tracks">Liked songs: <span>0</span></div>
+              <div id="last-updated">Last snapshot: <span>Never</span></div>
             </div>
           </div>
+          <div class="tabs-container">
+            <div class="tabs-header">
+              <button type="button" class="tab active" data-tab="current">Liked now</button>
+              <div id="snapshots-tab-container"></div>
+            </div>
 
-          <div class="atab-content" id="atab-ask">
-            <p class="hint">Describe what you want to hear. Songs are picked from <b>your saved library only</b>, using your notes and when you play them.</p>
-            <textarea id="ask-prompt" rows="3" placeholder="e.g. songs for a late-night drive, nothing sad"></textarea>
-            <div class="row"><label>Max songs <input type="number" id="ask-max" value="15" min="1" max="100"></label>
-              <button id="ask-btn" class="action-btn"><i class="fas fa-magic"></i> Make playlist</button>
-              <span id="ask-status" class="status"></span></div>
-            <div id="ask-result"></div>
-          </div>
+            <div class="tab-content active" id="current-tab">
+              <div class="controls">
+                <div class="search-container">
+                  <input type="search" id="search-input" aria-label="Search liked songs" placeholder="Search liked songs">
+                  <button id="search-btn" class="btn" type="button">Search</button>
+                </div>
+                <div class="sort-container">
+                  <label for="sort-select">Sort by</label>
+                  <select id="sort-select">
+                    <option value="date-desc">Date added (newest)</option>
+                    <option value="date-asc">Date added (oldest)</option>
+                    <option value="name-asc">Name (A-Z)</option>
+                    <option value="name-desc">Name (Z-A)</option>
+                    <option value="artist-asc">Artist (A-Z)</option>
+                    <option value="artist-desc">Artist (Z-A)</option>
+                  </select>
+                </div>
+              </div>
 
-          <div class="atab-content" id="atab-auto">
-            <p class="hint">Clusters come from <b>when</b> you listen (part of day, weekday/weekend, sittings, songs played together). They are computed the same way every time; Claude only names them.</p>
-            <div id="auto-summary" class="banner"></div>
-            <div class="row"><button id="auto-btn" class="action-btn"><i class="fas fa-layer-group"></i> Save as playlists (Claude names them)</button>
-              <span id="auto-status" class="status"></span></div>
-            <div id="auto-clusters"></div>
-          </div>
+              <div class="tracks-list-header">
+                <div class="track-number">#</div>
+                <div class="track-info-header">Track</div>
+                <div class="track-album">Album</div>
+                <div class="track-date-added">Added</div>
+                <div class="track-actions"></div>
+              </div>
 
-          <div class="atab-content" id="atab-saved">
-            <div id="saved-list"></div>
+              <div id="tracks-container"></div>
+              <div id="loading" class="loading hidden">
+                <div class="skeleton-rows" aria-hidden="true"><span></span><span></span><span></span></div>
+                <p>Loading your liked songs...</p>
+              </div>
+            </div>
+
+            <div id="snapshot-tabs-content"></div>
           </div>
         </div>
       </section>
     </main>
 
-    <footer>
-      <div class="footer-content">
-        <p>&copy; 2025 Don't Drop My Songs</p>
-        <p>A Napster-era inspired Spotify library tracker</p>
-      </div>
+    <footer class="foot">
+      <p>Kept on this machine in data/songs.db. Nothing is sent to Spotify unless you press Push to Spotify.</p>
     </footer>
   </div>
 
   <div id="audio-player" class="hidden">
     <div class="player-controls">
       <div class="now-playing">
-        <img id="player-img" src="https://via.placeholder.com/40" alt="Album cover">
+        <img id="player-img" src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==" alt="">
         <div class="track-info">
           <div id="player-track-name">No track playing</div>
           <div id="player-artist-name"></div>
