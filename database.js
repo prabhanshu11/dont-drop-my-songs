@@ -1,50 +1,385 @@
-// MOCKED DATABASE.JS because better-sqlite3 failed to build
+// Real SQLite store, using Node's built-in node:sqlite (Node >= 22.5).
+// History: the original used better-sqlite3; it failed to build, and commit ab04164
+// (2026-02-20) shipped a MOCK of this file, so nothing was ever saved. node:sqlite
+// needs no native build, so the real store is back, with the same exported API
+// plus: songs, listening events, notes, playlists.
+//
+// DB path: $SONGS_DB, default data/songs.db (data/ is gitignored). Tests use ':memory:'.
+const { DatabaseSync } = require('node:sqlite');
+const path = require('path');
+const fs = require('fs');
 const moment = require('moment');
 
-function initializeDatabase() {
-  console.log('MOCK DB: Database initialized successfully');
+let db = null;
+
+function open(dbPath) {
+  const p = dbPath || process.env.SONGS_DB || path.join(__dirname, 'data', 'songs.db');
+  if (p !== ':memory:') fs.mkdirSync(path.dirname(p), { recursive: true });
+  db = new DatabaseSync(p);
+  db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
+  return db;
 }
 
-function saveSnapshot(tracks) {
-  console.log('MOCK DB: saveSnapshot called with', tracks.length, 'tracks');
-  // Return a fake snapshot object
+function conn() {
+  if (!db) open();
+  return db;
+}
+
+function tx(fn) {
+  const d = conn();
+  d.exec('BEGIN');
+  try {
+    const r = fn();
+    d.exec('COMMIT');
+    return r;
+  } catch (e) {
+    d.exec('ROLLBACK');
+    throw e;
+  }
+}
+
+function initializeDatabase(dbPath) {
+  if (dbPath || !db) open(dbPath);
+  db.exec(`
+    -- One row per song we have ever seen, from any source. Never deleted:
+    -- that is the point of the app ("don't drop my songs").
+    CREATE TABLE IF NOT EXISTS songs (
+      id TEXT PRIMARY KEY,              -- 'spotify:<track id>' or 'youtube:<video id>'
+      source TEXT NOT NULL,             -- 'spotify' | 'youtube'
+      source_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      artist TEXT,
+      album TEXT,
+      album_image TEXT,
+      url TEXT,
+      duration_s REAL,
+      preview_url TEXT,
+      liked_added_at TEXT,              -- when he liked it (Spotify saved tracks)
+      in_liked INTEGER DEFAULT 0,       -- 1 if in the latest liked-tracks snapshot
+      first_seen TEXT NOT NULL,
+      last_seen TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS snapshots (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      date TEXT NOT NULL,
+      total_tracks INTEGER NOT NULL,
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+
+    -- The old schema had tracks.id as PRIMARY KEY, so a second snapshot of the same
+    -- song would have failed. Membership now lives in its own table.
+    CREATE TABLE IF NOT EXISTS snapshot_tracks (
+      snapshot_id INTEGER NOT NULL REFERENCES snapshots(id),
+      song_id TEXT NOT NULL REFERENCES songs(id),
+      added_at TEXT,
+      PRIMARY KEY (snapshot_id, song_id)
+    );
+
+    -- One row per time he played a song. origin_key makes every importer idempotent.
+    CREATE TABLE IF NOT EXISTS listen_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      song_id TEXT NOT NULL REFERENCES songs(id),
+      played_at TEXT NOT NULL,          -- ISO-8601 with offset, start of the play
+      ended_at TEXT,
+      listened_s REAL,                  -- how far into the track he got, if known
+      origin TEXT NOT NULL,             -- 'spotify-recently-played' | 'mpris-history'
+      origin_key TEXT NOT NULL UNIQUE
+    );
+    CREATE INDEX IF NOT EXISTS listen_events_played ON listen_events(played_at);
+    CREATE INDEX IF NOT EXISTS listen_events_song ON listen_events(song_id);
+
+    -- Notes on songs. track_pos_s = optional position in the track (mm:ss in the UI);
+    -- created_at = when he wrote it (always set), updated_at on edit.
+    CREATE TABLE IF NOT EXISTS notes (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      song_id TEXT NOT NULL REFERENCES songs(id),
+      body TEXT NOT NULL,
+      track_pos_s INTEGER,
+      created_at TEXT NOT NULL,
+      updated_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS notes_song ON notes(song_id);
+
+    CREATE TABLE IF NOT EXISTS playlists (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      kind TEXT NOT NULL,               -- 'prompt' | 'auto'
+      name TEXT NOT NULL,
+      description TEXT,
+      prompt TEXT,                      -- his prompt (kind = prompt)
+      cluster_key TEXT,                 -- deterministic cluster id (kind = auto)
+      criteria TEXT,                    -- JSON: how the cluster was formed
+      model TEXT,                       -- LLM backend/model that named or picked it
+      spotify_playlist_id TEXT,         -- set only after he presses "Push to Spotify"
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS playlist_items (
+      playlist_id INTEGER NOT NULL REFERENCES playlists(id),
+      song_id TEXT NOT NULL REFERENCES songs(id),
+      position INTEGER NOT NULL,
+      reason TEXT,
+      PRIMARY KEY (playlist_id, song_id)
+    );
+
+    -- Every LLM prompt and response, kept (Programs data-capture rule).
+    CREATE TABLE IF NOT EXISTS llm_calls (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ts TEXT NOT NULL,
+      purpose TEXT NOT NULL,
+      backend TEXT NOT NULL,
+      model TEXT,
+      prompt TEXT NOT NULL,
+      response TEXT,
+      cost_usd REAL,
+      ok INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS kv (
+      k TEXT PRIMARY KEY,
+      v TEXT
+    );
+  `);
+  console.log('Database initialized');
+}
+
+const now = () => moment().format();
+
+// ---------- songs ----------
+
+function upsertSong(s) {
+  const t = now();
+  conn().prepare(`
+    INSERT INTO songs (id, source, source_id, title, artist, album, album_image, url, duration_s,
+                       preview_url, liked_added_at, first_seen, last_seen)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      title = excluded.title,
+      artist = COALESCE(excluded.artist, songs.artist),
+      album = COALESCE(excluded.album, songs.album),
+      album_image = COALESCE(excluded.album_image, songs.album_image),
+      url = COALESCE(excluded.url, songs.url),
+      duration_s = COALESCE(excluded.duration_s, songs.duration_s),
+      preview_url = COALESCE(excluded.preview_url, songs.preview_url),
+      liked_added_at = COALESCE(excluded.liked_added_at, songs.liked_added_at),
+      last_seen = excluded.last_seen
+  `).run(s.id, s.source, s.source_id, s.title, s.artist ?? null, s.album ?? null,
+    s.album_image ?? null, s.url ?? null, s.duration_s ?? null, s.preview_url ?? null,
+    s.liked_added_at ?? null, s.first_seen || t, t);
+  return s.id;
+}
+
+function songFromSpotifyTrack(track, addedAt) {
   return {
-    snapshotId: 1,
-    date: moment().format('YYYY-MM-DD'),
-    totalTracks: tracks.length
+    id: `spotify:${track.id}`,
+    source: 'spotify',
+    source_id: track.id,
+    title: track.name,
+    artist: (track.artists || []).map(a => a.name).join(', '),
+    album: track.album ? track.album.name : null,
+    album_image: track.album && track.album.images && track.album.images.length ? track.album.images[0].url : null,
+    url: track.external_urls ? track.external_urls.spotify : `https://open.spotify.com/track/${track.id}`,
+    duration_s: track.duration_ms ? track.duration_ms / 1000 : null,
+    preview_url: track.preview_url || null,
+    liked_added_at: addedAt || null,
   };
 }
 
-function getAllSnapshots() {
-  console.log('MOCK DB: getAllSnapshots called');
-  return [];
+function getSong(id) {
+  return conn().prepare('SELECT * FROM songs WHERE id = ?').get(id);
 }
 
+// Library = every song we know, with listening stats and note counts.
+function getLibrary({ source } = {}) {
+  const where = source ? 'WHERE s.source = ?' : '';
+  const args = source ? [source] : [];
+  return conn().prepare(`
+    SELECT s.*,
+      (SELECT COUNT(*) FROM listen_events e WHERE e.song_id = s.id) AS plays,
+      (SELECT MAX(played_at) FROM listen_events e WHERE e.song_id = s.id) AS last_played,
+      (SELECT COUNT(*) FROM notes n WHERE n.song_id = s.id) AS note_count
+    FROM songs s ${where}
+    ORDER BY COALESCE(last_played, liked_added_at, first_seen) DESC
+  `).all(...args);
+}
+
+// ---------- snapshots (the original feature, now persisted for real) ----------
+
+function saveSnapshot(tracks) {
+  const date = moment().format('YYYY-MM-DD');
+  return tx(() => {
+    const r = conn().prepare('INSERT INTO snapshots (date, total_tracks, created_at) VALUES (?, ?, ?)')
+      .run(date, tracks.length, now());
+    const snapshotId = Number(r.lastInsertRowid);
+    const ins = conn().prepare('INSERT OR IGNORE INTO snapshot_tracks (snapshot_id, song_id, added_at) VALUES (?, ?, ?)');
+    conn().exec('UPDATE songs SET in_liked = 0 WHERE source = \'spotify\'');
+    for (const item of tracks) {
+      if (!item.track || !item.track.id) continue;
+      const song = songFromSpotifyTrack(item.track, item.added_at);
+      upsertSong(song);
+      conn().prepare('UPDATE songs SET in_liked = 1 WHERE id = ?').run(song.id);
+      ins.run(snapshotId, song.id, item.added_at || null);
+    }
+    return { snapshotId, date, totalTracks: tracks.length };
+  });
+}
+
+function getAllSnapshots() {
+  return conn().prepare('SELECT id, date, total_tracks, created_at FROM snapshots ORDER BY created_at DESC').all();
+}
+
+// Shape kept compatible with what public/app.js already renders for snapshots.
 function getTracksForSnapshot(snapshotId) {
-  console.log('MOCK DB: getTracksForSnapshot called for', snapshotId);
-  return [];
+  return conn().prepare(`
+    SELECT s.source_id AS id, ? AS snapshot_id, s.title AS name, s.artist, s.album, s.album_image,
+           st.added_at, s.url AS spotify_url, s.preview_url
+    FROM snapshot_tracks st JOIN songs s ON s.id = st.song_id
+    WHERE st.snapshot_id = ? ORDER BY st.added_at DESC
+  `).all(snapshotId, snapshotId);
 }
 
 function getLatestSnapshot() {
-  console.log('MOCK DB: getLatestSnapshot called');
-  return null;
+  return conn().prepare('SELECT id, date, total_tracks, created_at FROM snapshots ORDER BY created_at DESC LIMIT 1').get();
 }
 
 function wasSnapshotTakenToday() {
-  // Return true so it doesn't try to save a snapshot on every load
-  return true;
+  const r = conn().prepare('SELECT COUNT(*) AS c FROM snapshots WHERE date = ?').get(moment().format('YYYY-MM-DD'));
+  return r.c > 0;
 }
 
 function isMoreThan24HoursSinceLastSnapshot() {
-  return false;
+  const s = getLatestSnapshot();
+  if (!s) return true;
+  return moment().diff(moment(s.created_at), 'hours') >= 24;
+}
+
+// Songs that were in some snapshot but are not in the latest one = dropped from Spotify.
+function getDroppedSongs() {
+  const latest = getLatestSnapshot();
+  if (!latest) return [];
+  return conn().prepare(`
+    SELECT DISTINCT s.* FROM snapshot_tracks st JOIN songs s ON s.id = st.song_id
+    WHERE st.snapshot_id <> ? AND st.song_id NOT IN (SELECT song_id FROM snapshot_tracks WHERE snapshot_id = ?)
+  `).all(latest.id, latest.id);
+}
+
+// ---------- listening events ----------
+
+function addListenEvent(e) {
+  const r = conn().prepare(`
+    INSERT OR IGNORE INTO listen_events (song_id, played_at, ended_at, listened_s, origin, origin_key)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `).run(e.song_id, e.played_at, e.ended_at ?? null, e.listened_s ?? null, e.origin, e.origin_key);
+  return r.changes > 0;
+}
+
+function getListenEvents({ since } = {}) {
+  const where = since ? 'WHERE e.played_at >= ?' : '';
+  return conn().prepare(`
+    SELECT e.*, s.title, s.artist, s.source FROM listen_events e JOIN songs s ON s.id = e.song_id
+    ${where} ORDER BY e.played_at
+  `).all(...(since ? [since] : []));
+}
+
+function listenStats() {
+  return conn().prepare(`
+    SELECT COUNT(*) AS events, COUNT(DISTINCT song_id) AS songs, MIN(played_at) AS first, MAX(played_at) AS last,
+           COUNT(DISTINCT substr(played_at, 1, 10)) AS days
+    FROM listen_events
+  `).get();
+}
+
+// ---------- notes ----------
+
+function addNote(songId, body, trackPosS) {
+  const r = conn().prepare('INSERT INTO notes (song_id, body, track_pos_s, created_at) VALUES (?, ?, ?, ?)')
+    .run(songId, body, trackPosS ?? null, now());
+  return getNote(Number(r.lastInsertRowid));
+}
+
+function getNote(id) {
+  return conn().prepare('SELECT * FROM notes WHERE id = ?').get(id);
+}
+
+function updateNote(id, body, trackPosS) {
+  conn().prepare('UPDATE notes SET body = ?, track_pos_s = ?, updated_at = ? WHERE id = ?')
+    .run(body, trackPosS ?? null, now(), id);
+  return getNote(id);
+}
+
+function getNotes(songId) {
+  return conn().prepare('SELECT * FROM notes WHERE song_id = ? ORDER BY COALESCE(track_pos_s, 1e9), created_at').all(songId);
+}
+
+function getAllNotesBySong() {
+  const out = {};
+  for (const n of conn().prepare('SELECT * FROM notes ORDER BY song_id, COALESCE(track_pos_s, 1e9), created_at').all()) {
+    (out[n.song_id] = out[n.song_id] || []).push(n);
+  }
+  return out;
+}
+
+// ---------- playlists ----------
+
+function savePlaylist(p, items) {
+  return tx(() => {
+    const r = conn().prepare(`
+      INSERT INTO playlists (kind, name, description, prompt, cluster_key, criteria, model, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(p.kind, p.name, p.description ?? null, p.prompt ?? null, p.cluster_key ?? null,
+      p.criteria ? JSON.stringify(p.criteria) : null, p.model ?? null, now());
+    const id = Number(r.lastInsertRowid);
+    const ins = conn().prepare('INSERT OR IGNORE INTO playlist_items (playlist_id, song_id, position, reason) VALUES (?, ?, ?, ?)');
+    items.forEach((it, i) => ins.run(id, it.song_id, i, it.reason ?? null));
+    return getPlaylist(id);
+  });
+}
+
+function getPlaylist(id) {
+  const p = conn().prepare('SELECT * FROM playlists WHERE id = ?').get(id);
+  if (!p) return null;
+  p.criteria = p.criteria ? JSON.parse(p.criteria) : null;
+  p.items = conn().prepare(`
+    SELECT pi.position, pi.reason, s.* FROM playlist_items pi JOIN songs s ON s.id = pi.song_id
+    WHERE pi.playlist_id = ? ORDER BY pi.position
+  `).all(id);
+  return p;
+}
+
+function listPlaylists() {
+  return conn().prepare(`
+    SELECT p.*, (SELECT COUNT(*) FROM playlist_items pi WHERE pi.playlist_id = p.id) AS size
+    FROM playlists p ORDER BY p.created_at DESC, p.id DESC
+  `).all();
+}
+
+function setPlaylistSpotifyId(id, spotifyId) {
+  conn().prepare('UPDATE playlists SET spotify_playlist_id = ? WHERE id = ?').run(spotifyId, id);
+}
+
+// ---------- llm log + kv ----------
+
+function logLlmCall(c) {
+  conn().prepare(`INSERT INTO llm_calls (ts, purpose, backend, model, prompt, response, cost_usd, ok)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(now(), c.purpose, c.backend, c.model ?? null, c.prompt,
+    c.response ?? null, c.cost_usd ?? null, c.ok ? 1 : 0);
+}
+
+function kvGet(k) {
+  const r = conn().prepare('SELECT v FROM kv WHERE k = ?').get(k);
+  return r ? r.v : null;
+}
+
+function kvSet(k, v) {
+  conn().prepare('INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v').run(k, v);
 }
 
 module.exports = {
-  initializeDatabase,
-  saveSnapshot,
-  getAllSnapshots,
-  getTracksForSnapshot,
-  getLatestSnapshot,
-  wasSnapshotTakenToday,
-  isMoreThan24HoursSinceLastSnapshot
+  open, conn, initializeDatabase,
+  upsertSong, songFromSpotifyTrack, getSong, getLibrary,
+  saveSnapshot, getAllSnapshots, getTracksForSnapshot, getLatestSnapshot,
+  wasSnapshotTakenToday, isMoreThan24HoursSinceLastSnapshot, getDroppedSongs,
+  addListenEvent, getListenEvents, listenStats,
+  addNote, getNote, updateNote, getNotes, getAllNotesBySong,
+  savePlaylist, getPlaylist, listPlaylists, setPlaylistSpotifyId,
+  logLlmCall, kvGet, kvSet,
 };
