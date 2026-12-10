@@ -224,7 +224,7 @@ function saveSnapshot(tracks) {
 }
 
 function getAllSnapshots() {
-  return conn().prepare('SELECT id, date, total_tracks, created_at FROM snapshots ORDER BY created_at DESC').all();
+  return conn().prepare('SELECT id, date, total_tracks, created_at FROM snapshots ORDER BY id DESC').all();
 }
 
 // Shape kept compatible with what public/app.js already renders for snapshots.
@@ -238,7 +238,7 @@ function getTracksForSnapshot(snapshotId) {
 }
 
 function getLatestSnapshot() {
-  return conn().prepare('SELECT id, date, total_tracks, created_at FROM snapshots ORDER BY created_at DESC LIMIT 1').get();
+  return conn().prepare('SELECT id, date, total_tracks, created_at FROM snapshots ORDER BY id DESC LIMIT 1').get();
 }
 
 function wasSnapshotTakenToday() {

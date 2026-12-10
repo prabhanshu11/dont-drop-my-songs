@@ -58,7 +58,10 @@ function sessions(events) {
       lastEnd = start;
     }
     cur.events.push(e);
-    const end = e.ended_at ? moment(e.ended_at) : start.clone().add(e.listened_s || 0, 'seconds');
+    // End of real listening = start + how far he got (+1 min slack). The recorder's ended_at
+    // can be hours later when a track sat paused (seen 2026-12-06: paused 09:33 -> 20:55).
+    let end = start.clone().add((e.listened_s || 0) + 60, 'seconds');
+    if (e.ended_at && moment(e.ended_at).isBefore(end)) end = moment(e.ended_at);
     if (end.isAfter(lastEnd)) lastEnd = end;
     cur.end = lastEnd.format();
   }
@@ -71,9 +74,13 @@ function uniqueSongsByPlays(events) {
   return [...c.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).map(([song_id, plays]) => ({ song_id, plays }));
 }
 
-function cluster(events, opts = {}) {
+const SKIP_S = 30;   // a play that stopped before 30 s is a skip, not a signal
+
+function cluster(allEvents, opts = {}) {
   const minSongs = opts.minSongs || 3;
+  const events = allEvents.filter(e => e.listened_s == null || e.listened_s >= SKIP_S);
   const summary = historySummary(events);
+  summary.skips_ignored = allEvents.length - events.length;
   const clusters = [];
 
   // --- time of day (x weekday/weekend) ---
@@ -149,4 +156,4 @@ function cluster(events, opts = {}) {
   return { summary, clusters };
 }
 
-module.exports = { cluster, sessions, historySummary, daypart, dayType, SESSION_GAP_MIN };
+module.exports = { cluster, sessions, historySummary, daypart, dayType, SESSION_GAP_MIN, SKIP_S };
