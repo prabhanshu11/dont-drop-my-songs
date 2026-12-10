@@ -73,3 +73,20 @@ A Napster-era inspired web application that displays a list of your liked tracks
 ## License
 
 ISC
+
+## Added 2026-12-11: saved library, notes, playlists (branch feature/playlists-notes-1211)
+
+- **Real storage again.** `database.js` had been committed as a mock (nothing was saved).
+  It now uses Node's built-in `node:sqlite` (Node >= 22.5, no native build); file `data/songs.db`.
+- **Listening history.** Imported every 30 min from the laptop's MPRIS history
+  (`~/.local/state/mpv-history/history.jsonl`, Spotify desktop plays) and, once you have logged in,
+  from Spotify's recently-played API. Browser YouTube is only taken from "<Artist> - Topic" channels
+  or music.youtube.com.
+- **Notes on songs** (Saved Library tab, click a song): free text, optional mm:ss position, written-at
+  time, editable. Drafts autosave in the browser.
+- **Ask for a Playlist**: a prompt -> songs from your saved library only.
+- **Auto Playlists**: deterministic clusters (part of day, sittings, played-together); Claude only names them.
+- **Push to Spotify** is a button on a saved playlist; nothing is pushed automatically.
+- **LLM**: everything goes through `llm.js`. `LLM_BACKEND=claude-cli` (default, `claude -p`,
+  `LLM_MODEL=haiku`), `anthropic` (needs `ANTHROPIC_API_KEY`), `fake` (tests). Calls are logged in `llm_calls`.
+- Tests: `npm test` (synthetic fixture, in-memory DB). Browser check: `uv run tests/browser_verify.py notes|ask|auto`.

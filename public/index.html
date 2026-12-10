@@ -78,6 +78,51 @@
           <div id="snapshot-tabs-content"></div>
         </div>
       </div>
+
+      <!-- Archive: works without logging in; reads the local DB (library, listening history,
+           notes, playlists). Added 2026-12-11. -->
+      <section id="archive-section">
+        <div class="tabs-container">
+          <div class="tabs-header">
+            <div class="tab archive-tab active" data-atab="library">Saved Library <span id="lib-count" class="pill">0</span></div>
+            <div class="tab archive-tab" data-atab="ask">Ask for a Playlist</div>
+            <div class="tab archive-tab" data-atab="auto">Auto Playlists</div>
+            <div class="tab archive-tab" data-atab="saved">Saved Playlists</div>
+          </div>
+          <div id="listening-banner" class="banner"></div>
+
+          <div class="atab-content active" id="atab-library">
+            <div class="controls">
+              <div class="search-container"><input type="text" id="lib-search" placeholder="Search saved songs..."></div>
+            </div>
+            <div class="lib-layout">
+              <div id="lib-list"></div>
+              <aside id="song-panel" class="hidden"></aside>
+            </div>
+          </div>
+
+          <div class="atab-content" id="atab-ask">
+            <p class="hint">Describe what you want to hear. Songs are picked from <b>your saved library only</b>, using your notes and when you play them.</p>
+            <textarea id="ask-prompt" rows="3" placeholder="e.g. songs for a late-night drive, nothing sad"></textarea>
+            <div class="row"><label>Max songs <input type="number" id="ask-max" value="15" min="1" max="100"></label>
+              <button id="ask-btn" class="action-btn"><i class="fas fa-magic"></i> Make playlist</button>
+              <span id="ask-status" class="status"></span></div>
+            <div id="ask-result"></div>
+          </div>
+
+          <div class="atab-content" id="atab-auto">
+            <p class="hint">Clusters come from <b>when</b> you listen (part of day, weekday/weekend, sittings, songs played together). They are computed the same way every time; Claude only names them.</p>
+            <div id="auto-summary" class="banner"></div>
+            <div class="row"><button id="auto-btn" class="action-btn"><i class="fas fa-layer-group"></i> Save as playlists (Claude names them)</button>
+              <span id="auto-status" class="status"></span></div>
+            <div id="auto-clusters"></div>
+          </div>
+
+          <div class="atab-content" id="atab-saved">
+            <div id="saved-list"></div>
+          </div>
+        </div>
+      </section>
     </main>
 
     <footer>
@@ -104,5 +149,6 @@
   </div>
 
   <script src="app.js"></script>
+  <script src="archive.js"></script>
 </body>
 </html>
