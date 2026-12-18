@@ -1,0 +1,13 @@
+[Unit]
+Description=Songs app: do approved access changes on Spotify's User Management page (one pass)
+After=dont-drop-my-songs.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/Programs/dont-drop-my-songs
+EnvironmentFile=%h/Programs/dont-drop-my-songs/.env
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
+ExecStart=/usr/bin/python3 deploy/desktop/approval_worker.py
+TimeoutStartSec=420
+StandardOutput=append:%h/logs/songs-approvals.log
+StandardError=append:%h/logs/songs-approvals.log

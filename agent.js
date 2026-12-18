@@ -3,7 +3,10 @@
 //
 // Tools it gets: `songs-tool sql` (read-only archive), `songs-tool spotify` (his Spotify, through this
 // server), WebSearch, WebFetch. Nothing else: no file edits, no other shell commands.
-// What the server allows on Spotify is decided in server.js (/api/agent/spotify), not here.
+// What the server allows on Spotify is decided in server.js (/api/agent/spotify), not here: reads,
+// creating private playlists, changing only the playlists THIS run created, and appending songs to
+// any playlist. Web text can reach the agent (prompt injection), so it is treated as hostile:
+// the child process gets a minimal environment (no app secrets) and the write rules are per run.
 // Model: SONGS_AGENT_MODEL, default sonnet. Never Fable.
 const { spawn } = require('child_process');
 const crypto = require('crypto');
@@ -12,9 +15,22 @@ const path = require('path');
 const fs = require('fs');
 const db = require('./database');
 
-const tokens = new Map();   // token -> expiry ms; one per run
-function issueToken(ms) { const t = crypto.randomBytes(24).toString('hex'); tokens.set(t, Date.now() + ms); return t; }
-function checkToken(t) { const exp = tokens.get(t); if (!exp) return false; if (Date.now() > exp) { tokens.delete(t); return false; } return true; }
+const tokens = new Map();   // token -> { exp, created: Set of playlist ids this run made }
+function issueToken(ms) { const t = crypto.randomBytes(24).toString('hex'); tokens.set(t, { exp: Date.now() + ms, created: new Set() }); return t; }
+function checkToken(t) { const r = tokens.get(t); if (!r) return false; if (Date.now() > r.exp) { tokens.delete(t); return false; } return true; }
+function noteCreated(t, playlistId) { const r = tokens.get(t); if (r && playlistId) r.created.add(String(playlistId)); }
+function createdBy(t, playlistId) { const r = tokens.get(t); return !!(r && r.created.has(String(playlistId))); }
+
+// Only what `claude` needs to run with his login (HOME holds it) and what songs-tool needs.
+// Never the app's secrets (OWNER_PROXY_SECRET, SESSION_SECRET, SONGS_WORKER_TOKEN, CLIENT_SECRET, ...).
+function childEnv(token) {
+  const env = { PATH: path.join(__dirname, 'bin') + ':' + (process.env.PATH || '/usr/bin:/bin'), HOME: process.env.HOME || os.homedir(),
+    SONGS_AGENT_TOKEN: token, SONGS_AGENT_URL: `http://127.0.0.1:${process.env.PORT || 51912}` };
+  for (const [k, v] of Object.entries(process.env)) {
+    if (/^(CLAUDE_CODE_|OTEL_)/.test(k) || ['LANG', 'LC_ALL', 'TMPDIR', 'XDG_CONFIG_HOME', 'XDG_RUNTIME_DIR'].includes(k)) env[k] = v;
+  }
+  return env;
+}
 
 const SCHEMA = {
   type: 'object',
@@ -44,7 +60,7 @@ TOOLS (run through Bash, exactly these commands):
               playlists, playlist_items, snapshots, snapshot_tracks.
       Returns at most 300 rows: aggregate and filter in SQL instead of dumping the library.
   songs-tool spotify GET "/v1/..."            any read of the Spotify Web API with his login (search, artists, albums, his playlists, top tracks, recently played, ...)
-  songs-tool spotify POST|PUT "/v1/..." '<json>'   only for creating or filling playlists; everything else is refused by the server.
+  songs-tool spotify POST|PUT "/v1/..." '<json>'   POST creates a private playlist or adds songs to one; PUT works only on a playlist created in this run. Everything else is refused by the server.
   WebSearch / WebFetch                        for facts about music you cannot get from the two above (release context, genres, charts, lyrics themes, films a song is from).
 
 RULES
@@ -73,8 +89,7 @@ function run({ prompt, maxSongs = 25 }) {
   return new Promise((resolve, reject) => {
     const child = spawn('claude', args, {
       cwd: work, stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, PATH: path.join(__dirname, 'bin') + ':' + process.env.PATH, SONGS_AGENT_TOKEN: token,
-             SONGS_AGENT_URL: `http://127.0.0.1:${process.env.PORT || 51912}` },
+      env: childEnv(token),
     });
     let out = ''; let err = '';
     const done = (fn, v) => { clearTimeout(timer); tokens.delete(token); fn(v); };
@@ -94,4 +109,4 @@ function run({ prompt, maxSongs = 25 }) {
   });
 }
 
-module.exports = { run, checkToken, SCHEMA };
+module.exports = { run, checkToken, issueToken, noteCreated, createdBy, childEnv, SCHEMA };

@@ -339,6 +339,7 @@ img.track-image[src^="data:"], img.user-image[src^="data:"], #player-img[src^="d
 
 /* ---------- people: the public gate, the request form, People, the owner pages (2026-12-18) ---------- */
 #gate { display: none; }
+body:not(.is-owner) .owner-only { display: none !important; }
 body.is-gate #gate { display: block; }
 body.is-gate .sections, body.is-gate #archive-section, body.is-gate #spotify-pill { display: none; }
 body.is-gate .top { grid-template-columns: 1fr auto; grid-template-areas: "mark tools"; }

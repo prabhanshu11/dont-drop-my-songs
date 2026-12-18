@@ -28,9 +28,24 @@ const pages = require('./owner-pages');
 
 const LOOPBACK = ['127.0.0.1', '::1', '::ffff:127.0.0.1'];
 const SPOTIFY_ID_RE = database.SPOTIFY_ID_RE;
-const NAME_RE = /^\p{L}[\p{L}\p{M} .'\-]{1,59}$/u;
+// A name is typed into Spotify's dashboard by a browser agent, so it must not be able to carry a
+// sentence: at most 4 words of letters (any script, with combining marks), ' and -, single spaces,
+// no dots, no digits, 2 to 60 characters. Same rule in deploy/desktop/approval_worker.py NAME_RE.
+const NAME_RE = /^\p{L}[\p{L}\p{M}'\-]*(?: \p{L}[\p{L}\p{M}'\-]*){0,3}$/u;
 const EMAIL_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._%+-]{0,62}[A-Za-z0-9_%+-])?@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.[A-Za-z]{2,24}$/;
 const REPLAY_MS = 10 * 60 * 1000;
+
+// Rate-limit key: an IPv4 address as is, an IPv6 address by its /64 (one home or one server
+// usually owns a whole /64, so per-address limits would be free to get around).
+function ipKey(ip) {
+  let s = String(ip || 'unknown').replace(/%.*$/, '').replace(/^::ffff:(?=\d+\.\d+\.\d+\.\d+$)/i, '');
+  if (!s.includes(':')) return s;
+  const [head, tail = ''] = s.split('::');
+  const h = head ? head.split(':') : [], t = tail ? tail.split(':') : [];
+  const full = s.includes('::') ? [...h, ...Array(Math.max(0, 8 - h.length - t.length)).fill('0'), ...t] : h;
+  s = full.slice(0, 4).map(x => (parseInt(x || '0', 16) || 0).toString(16)).join(':');
+  return `${s}::/64`;
+}
 
 function safeEqual(a, b) {
   const ha = crypto.createHash('sha256').update(String(a)).digest();
@@ -68,8 +83,10 @@ function createApp({ registry } = {}) {
     const v = s.slice(0, i);
     return safeEqual(s.slice(i + 1), hmac(v)) ? v : null;
   };
+  // A malformed cookie (bad %-escape) is ignored, never a 500.
+  const decode = v => { try { return decodeURIComponent(v); } catch { return ''; } };
   const cookies = req => Object.fromEntries(String(req.headers.cookie || '').split(';').map(c => c.trim()).filter(Boolean)
-    .map(c => { const i = c.indexOf('='); return i < 0 ? [c, ''] : [c.slice(0, i), decodeURIComponent(c.slice(i + 1))]; }));
+    .map(c => { const i = c.indexOf('='); return i < 0 ? [c, ''] : [c.slice(0, i), decode(c.slice(i + 1))]; }));
   const cookieOpts = (req, maxAge) => ({ httpOnly: true, sameSite: 'lax', secure: req.secure || process.env.COOKIE_SECURE === '1', path: COOKIE_PATH, ...(maxAge ? { maxAge } : {}) });
   const csrfFor = id => hmac(`csrf:${id}`);
 
@@ -154,7 +171,7 @@ function createApp({ registry } = {}) {
   function startSession(req, res, fields) {
     if (req.sid) reg.deleteSession(req.sid);           // a new id at every login: no fixation
     const sid = reg.createSession(fields);
-    res.cookie('ddms_sid', sign(sid), cookieOpts(req, 30 * 864e5));
+    res.cookie('ddms_sid', sign(sid), cookieOpts(req, (fields.days || 30) * 864e5));
     req.sid = sid;
     return sid;
   }
@@ -190,7 +207,8 @@ function createApp({ registry } = {}) {
     const got = req.get('x-songs-owner');
     if (!want || !got || !safeEqual(got, want)) return res.status(403).type('text').send('Owner login is only available through the website login.');
     const ownerId = process.env.OWNER_SPOTIFY_ID || owner.kvGet('owner_spotify_id') || null;
-    startSession(req, res, { spotify_id: ownerId, role: 'owner', via: 'owner-header' });
+    // One day: this session is not tied to the website's GitHub session, so it must not outlive it by much.
+    startSession(req, res, { spotify_id: ownerId, role: 'owner', via: 'owner-header', days: 1 });
     res.redirect(BASE_PATH + safeNext(req.query.next));
   });
 
@@ -206,7 +224,9 @@ function createApp({ registry } = {}) {
       params.code_challenge_method = 'S256';
       params.code_challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
     }
-    reg.saveOauthState(state, nonce, verifier);
+    try { reg.saveOauthState(state, nonce, verifier); } catch (e) {
+      return res.status(e.status || 503).type('text').send(e.status ? e.message : 'Login is not available right now. Try again later.');
+    }
     res.cookie('ddms_oauth', sign(nonce), cookieOpts(req, 15 * 60e3));
     res.redirect(spotify.ACCOUNTS() + '/authorize?' + querystring.stringify(params));
   });
@@ -321,7 +341,7 @@ function createApp({ registry } = {}) {
     const email = String(body.email ?? '').trim();
     const note = String(body.note ?? '').replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '').trim();
     const errors = {};
-    if (!NAME_RE.test(name) || name.length < 2) errors.name = 'Use your full name as on Spotify: letters, spaces, dots, apostrophes and hyphens only, 2 to 60 characters.';
+    if (!NAME_RE.test(name) || name.length < 2 || name.length > 60) errors.name = 'Use your full name as on Spotify: at most 4 words of letters, with apostrophes or hyphens if needed. No dots or digits, 2 to 60 characters.';
     if (email.length > 120 || !EMAIL_RE.test(email) || email.includes('..')) errors.email = 'Use the one email address of your Spotify account, like name@example.com.';
     if (note.length > 300) errors.note = 'The note can be at most 300 characters.';
     return { name, email, note, errors };
@@ -331,8 +351,10 @@ function createApp({ registry } = {}) {
     if (isMember(req.session)) return res.status(409).json({ error: 'You are already in.' });
     const v = validRequest(req.body || {});
     if (Object.keys(v.errors).length) return res.status(400).json({ error: Object.values(v.errors)[0], fields: v.errors });
-    const { request, token } = reg.createRequest({ name: v.name, email: v.email, note: v.note, ip: req.ip || 'unknown',
-      spotify_id: null }, { perIpPerHour: Number(process.env.SONGS_REQUESTS_PER_IP_HOUR || 3), maxPending: Number(process.env.SONGS_MAX_PENDING || 20) });
+    const p = req.session && req.session.role === 'visitor' ? (req.session.prefill || {}) : {};
+    const verified = !!(p.email && p.email.toLowerCase() === v.email.toLowerCase());
+    const { request, token } = reg.createRequest({ name: v.name, email: v.email, note: v.note, ip: ipKey(req.ip),
+      spotify_id: null, verified },{ perIpPerHour: Number(process.env.SONGS_REQUESTS_PER_IP_HOUR || 3), maxPending: Number(process.env.SONGS_MAX_PENDING || 20) });
     notify.requestCreated(request);
     res.status(201).json({ token, status: request.status });
   }));
@@ -576,31 +598,42 @@ function createApp({ registry } = {}) {
     if (!local || !agent.checkToken(req.get('x-agent-token') || '')) return res.status(403).json({ error: 'agent tools are only available to a running playlist agent' });
     next();
   }
-  app.post('/api/agent/sql', agentOnly, wrap((req, res) => res.json(owner.agentQuery(req.body.sql))));
+  app.post('/api/agent/sql', agentOnly, wrap(async (req, res) => res.json(await owner.agentQuery(req.body.sql))));
 
-  // What the agent may do on Spotify. Reads: anything. Writes: only creating and filling playlists.
-  // Never DELETE, never his liked songs (the point of this app is not losing them), never follows, playback or account.
-  const SPOTIFY_WRITE_OK = [
-    /^\/v1\/me\/playlists$/, /^\/v1\/users\/[^/]+\/playlists$/,
-    /^\/v1\/playlists\/[A-Za-z0-9]+$/, /^\/v1\/playlists\/[A-Za-z0-9]+\/(tracks|items)$/,
-  ];
+  // What the agent may do on Spotify (its input can include hostile web text, so these rules are the guard):
+  //   GET anything;
+  //   POST /v1/me/playlists or /v1/users/<id>/playlists: create a playlist, always private; its id is
+  //        remembered for this run;
+  //   POST /v1/playlists/<id>/tracks|items: append songs to any playlist (never replaces);
+  //   PUT  /v1/playlists/<id> and /v1/playlists/<id>/tracks|items: ONLY on a playlist this run created
+  //        (rename, reorder, replace its own work; public forced off).
+  // Never DELETE, never PUT on his existing playlists, never his liked songs, follows, playback or account.
+  const CREATE = [/^\/v1\/me\/playlists$/, /^\/v1\/users\/[^/]+\/playlists$/];
+  const ONE_PLAYLIST = /^\/v1\/playlists\/([A-Za-z0-9]+)(?:\/(tracks|items))?$/;
   app.post('/api/agent/spotify', agentOnly, wrap(async (req, res) => {
     const method = String(req.body.method || 'GET').toUpperCase();
     const p = String(req.body.path || '');
+    const runToken = req.get('x-agent-token');
     if (!p.startsWith('/v1/') || p.includes('..') || /[\s#]/.test(p)) return res.status(400).json({ error: 'path must start with /v1/' });
     const bare = p.split('?')[0];
+    let body = req.body.body && typeof req.body.body === 'object' ? { ...req.body.body } : {};
+    const creating = method === 'POST' && CREATE.some(r => r.test(bare));
+    const m = ONE_PLAYLIST.exec(bare);
     if (method !== 'GET') {
-      if (!['POST', 'PUT'].includes(method) || !SPOTIFY_WRITE_OK.some(r => r.test(bare))) {
-        return res.status(403).json({ error: `refused: ${method} ${bare}. Only creating playlists and adding songs to them is allowed; liked songs can never be changed.` });
+      const appendOnly = method === 'POST' && m && m[2];
+      const ownRun = method === 'PUT' && m && agent.createdBy(runToken, m[1]);
+      if (!creating && !appendOnly && !ownRun) {
+        return res.status(403).json({ error: `refused: ${method} ${bare}. Allowed: create a private playlist, add songs to a playlist, and change only playlists created in this run. Liked songs can never be changed.` });
       }
-      if (method === 'POST' && /\/playlists$/.test(bare) && req.body.body && req.body.body.public !== false) req.body.body.public = false; // new playlists are private
+      if (creating || (ownRun && !m[2])) body = { ...body, public: false };     // never public
     }
     if (!spotify.hasLogin(owner)) return res.status(409).json({ error: 'He has not logged in with Spotify in this app yet.' });
     const access_token = await spotify.accessToken(owner);
     if (!access_token) return res.status(409).json({ error: 'Spotify login expired: he needs to press Login with Spotify again.' });
     try {
-      const r = await spotify.axios({ method, url: spotify.API() + p, data: method === 'GET' ? undefined : (req.body.body || {}),
+      const r = await spotify.axios({ method, url: spotify.API() + p, data: method === 'GET' ? undefined : body,
         headers: { Authorization: `Bearer ${access_token}`, 'Content-Type': 'application/json' }, timeout: 20000 });
+      if (creating && r.data && r.data.id) agent.noteCreated(runToken, r.data.id);
       if (method !== 'GET') console.log(`agent Spotify write: ${method} ${bare} -> ${r.status}`);
       res.status(r.status).json(r.data || {});
     } catch (e) {
@@ -609,6 +642,19 @@ function createApp({ registry } = {}) {
   }));
 
   app.use('/api', (req, res) => res.status(404).json({ error: 'no such endpoint' }));
+
+  // Last stop for any error (bad JSON body, a body too large, a bug): a short message, never a
+  // stack trace or a file path. JSON for /api, plain text elsewhere.
+  app.use((err, req, res, next) => {   // eslint-disable-line no-unused-vars
+    const status = Number(err.status || err.statusCode) >= 400 && Number(err.status || err.statusCode) < 600 ? Number(err.status || err.statusCode) : 500;
+    if (status >= 500) console.error(`${req.method} ${req.path}:`, err.message);
+    const msg = err.type === 'entity.parse.failed' ? 'The request body is not valid JSON.'
+      : err.type === 'entity.too.large' ? 'The request is too large.'
+        : status >= 500 ? 'Something went wrong on the server.' : 'The request was not understood.';
+    if (res.headersSent) return;
+    if (req.path.startsWith('/api/')) res.status(status).json({ error: msg });
+    else res.status(status).type('text').send(msg);
+  });
   return app;
 }
 
@@ -630,4 +676,4 @@ function start() {
 
 if (require.main === module) start();
 
-module.exports = { createApp, start };
+module.exports = { createApp, start, ipKey };

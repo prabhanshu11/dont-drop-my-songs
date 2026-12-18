@@ -50,6 +50,7 @@ function openRegistry(p = process.env.SONGS_REGISTRY_DB || path.join(__dirname, 
       status TEXT NOT NULL,
       spotify_id TEXT,
       ip TEXT,
+      verified INTEGER NOT NULL DEFAULT 0,    -- 1: sent right after a Spotify login with this same email
       detail TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
@@ -84,6 +85,8 @@ function openRegistry(p = process.env.SONGS_REGISTRY_DB || path.join(__dirname, 
     );
     CREATE TABLE IF NOT EXISTS request_attempts (ip TEXT NOT NULL, at INTEGER NOT NULL);
   `);
+  // Columns added after the first version of this file (a registry.db made before keeps working).
+  try { db.exec('ALTER TABLE access_requests ADD COLUMN verified INTEGER NOT NULL DEFAULT 0'); } catch { /* already there */ }
 
   const one = (sql, ...a) => db.prepare(sql).get(...a);
   const all = (sql, ...a) => db.prepare(sql).all(...a);
@@ -104,8 +107,8 @@ function openRegistry(p = process.env.SONGS_REGISTRY_DB || path.join(__dirname, 
     if (email) {
       const r = one(`SELECT id FROM access_requests WHERE lower(email) = lower(?) AND status IN ('approved','adding','active')
                      ORDER BY id DESC LIMIT 1`, email);
-      if (r) {
-        run('UPDATE users SET request_id = ? WHERE spotify_id = ? AND request_id IS NULL', r.id, spotify_id);
+      if (r) {   // the newest open request is theirs (after a removal and a new approval, the new one)
+        run('UPDATE users SET request_id = ? WHERE spotify_id = ?', r.id, spotify_id);
         run("UPDATE access_requests SET spotify_id = ?, status = 'active', updated_at = ? WHERE id = ?", spotify_id, t, r.id);
       }
     }
@@ -132,7 +135,10 @@ function openRegistry(p = process.env.SONGS_REGISTRY_DB || path.join(__dirname, 
   const requestByToken = token => (token ? one('SELECT * FROM access_requests WHERE token_hash = ?', sha(token)) : null);
   const listRequests = () => all('SELECT * FROM access_requests ORDER BY id DESC');
 
-  function createRequest({ name, email, note, ip, spotify_id }, { perIpPerHour = 3, maxPending = 20 } = {}) {
+  // ip = the rate-limit key (an IPv4 address or an IPv6 /64, see server.js ipKey).
+  // verified = sent by someone who just logged in with Spotify and Spotify gave this same email: such a
+  // request replaces an unverified PENDING one for the email (someone else may have filed it to block them).
+  function createRequest({ name, email, note, ip, spotify_id, verified = false }, { perIpPerHour = 3, maxPending = 20 } = {}) {
     // Every attempt counts toward the limit, also the refused ones (outside the transaction on purpose).
     run('DELETE FROM request_attempts WHERE at < ?', Date.now() - 3600e3);
     const tries = one('SELECT COUNT(*) AS n FROM request_attempts WHERE ip = ?', ip).n;
@@ -142,12 +148,15 @@ function openRegistry(p = process.env.SONGS_REGISTRY_DB || path.join(__dirname, 
       if (slots().free <= 0) throw fail(409, 'All places are taken right now, so no new requests are accepted.');
       const pending = one("SELECT COUNT(*) AS n FROM access_requests WHERE status = 'pending'").n;
       if (pending >= maxPending) throw fail(503, 'Too many requests are already waiting. Try again in a few days.');
-      const dup = one(`SELECT id FROM access_requests WHERE lower(email) = lower(?) AND status IN (${OPEN_STATUSES.map(() => '?').join(',')})`, email, ...OPEN_STATUSES);
-      if (dup) throw fail(409, 'A request for this email is already open.');
+      const dup = one(`SELECT id, status, verified FROM access_requests WHERE lower(email) = lower(?) AND status IN (${OPEN_STATUSES.map(() => '?').join(',')})`, email, ...OPEN_STATUSES);
+      if (dup && verified && dup.status === 'pending' && !dup.verified) {
+        setRequestStatus(dup.id, 'declined', 'Replaced by a request sent from that Spotify account itself.');
+        run("UPDATE approval_jobs SET status = 'cancelled', updated_at = ? WHERE request_id = ? AND status = 'queued'", nowIso(), dup.id);
+      } else if (dup) throw fail(409, 'A request for this email is already open.');
       const token = crypto.randomBytes(24).toString('base64url');
       const t = nowIso();
-      const r = run(`INSERT INTO access_requests (token_hash, name, email, note, status, spotify_id, ip, created_at, updated_at)
-                     VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?)`, sha(token), name, email, note || null, spotify_id || null, ip, t, t);
+      const r = run(`INSERT INTO access_requests (token_hash, name, email, note, status, spotify_id, ip, verified, created_at, updated_at)
+                     VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)`, sha(token), name, email, note || null, spotify_id || null, ip, verified ? 1 : 0, t, t);
       return { request: getRequest(Number(r.lastInsertRowid)), token };
     });
   }
@@ -170,6 +179,8 @@ function openRegistry(p = process.env.SONGS_REGISTRY_DB || path.join(__dirname, 
       if (!['pending', 'declined'].includes(r.status)) throw fail(409, `This request is ${r.status}, so it cannot be approved now.`);
       if (slots().free <= 0) throw fail(409, `All ${slots().total} places on Spotify's list are used. Remove someone first.`);
       queueJob(r.id, 'add');
+      // Someone whose access was removed earlier and is approved again may log in again.
+      run("UPDATE users SET status = 'active' WHERE role = 'user' AND status = 'removed' AND lower(email) = lower(?)", r.email);
       return setRequestStatus(r.id, 'approved');
     });
   }
@@ -273,8 +284,12 @@ function openRegistry(p = process.env.SONGS_REGISTRY_DB || path.join(__dirname, 
   const deleteSession = sid => run('DELETE FROM sessions WHERE sid_hash = ?', sha(sid));
 
   // ---------- oauth states ----------
+  // Every "Log in with Spotify" press writes a row: expired rows go on each insert, and above
+  // SONGS_MAX_LOGIN_STATES (2000) live rows new logins are refused, so a flood cannot fill the disk.
   function saveOauthState(state, nonce, verifier) {
     run('DELETE FROM oauth_states WHERE created_at < ?', Date.now() - 30 * 60e3);
+    const live = one('SELECT COUNT(*) AS n FROM oauth_states').n;
+    if (live >= Number(process.env.SONGS_MAX_LOGIN_STATES || 2000)) throw fail(503, 'Too many logins are being started right now. Try again in half an hour.');
     run('INSERT INTO oauth_states (state, nonce_hash, verifier, created_at) VALUES (?, ?, ?, ?)', state, sha(nonce), verifier, Date.now());
   }
   const getOauthState = state => (state ? one('SELECT * FROM oauth_states WHERE state = ?', String(state)) : null);

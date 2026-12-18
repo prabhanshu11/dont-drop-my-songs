@@ -158,7 +158,7 @@ document.addEventListener('DOMContentLoaded', () => {
   function emptyLibrary(q) {
     if (q) return `<div class="empty"><h2>No kept song matches "${esc(q)}"</h2><p>Search looks at title, artist and album.</p></div>`;
     if (filter === 'notes') return '<div class="empty"><h2>No notes yet</h2><p>Open a song and write what it means to you, or mark a moment in the track. The agent reads your notes when you ask it for songs.</p></div>';
-    return '<div class="empty"><h2>Nothing kept yet</h2><p>Songs arrive two ways: plays in the Spotify app on this laptop (read every 30 minutes), and your liked songs once Spotify is connected.</p><button type="button" class="btn" data-goto="spotify">Connect Spotify</button></div>';
+    return `<div class="empty"><h2>Nothing kept yet</h2><p>${isOwner() ? 'Songs arrive two ways: plays in the Spotify app on this laptop (read every 30 minutes), and your liked songs once Spotify is connected.' : 'Your liked songs arrive at the first check after you log in with Spotify, and your plays every 30 minutes after that.'}</p><button type="button" class="btn" data-goto="spotify">Connect Spotify</button></div>`;
   }
 
   // One song row for every list in the app. Tapping it anywhere opens that song's record.
@@ -626,7 +626,8 @@ document.addEventListener('DOMContentLoaded', () => {
     const st = d.stats || {};
     $('#listening-banner').innerHTML = st.events
       ? `${st.days < 60 ? '<b>Listening history is thin.</b> ' : ''}It starts on ${esc(date(st.first))}: <b>${num(st.events)}</b> plays of <b>${num(st.songs)}</b> songs on <b>${plural(st.days, 'day')}</b>. Anything you played before that is not recorded here.`
-      : 'No plays recorded yet. They come from the Spotify app on this laptop and from Spotify\'s recently-played list, read every 30 minutes.';
+      : (isOwner() ? 'No plays recorded yet. They come from the Spotify app on this laptop and from Spotify\'s recently-played list, read every 30 minutes.'
+        : 'No plays recorded yet. They come from Spotify\'s recently-played list, read every 30 minutes.');
     const plays = [...d.plays].sort((a, b) => new Date(b.played_at) - new Date(a.played_at));
     let html = '', cur = null;
     const dayName = ts => new Date(ts).toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' });
@@ -655,7 +656,7 @@ document.addEventListener('DOMContentLoaded', () => {
       <p class="pl-meta">${esc(plain(c.criteria.rule))}${c.type === 'session' && c.criteria.day_type ? `, ${esc(c.criteria.day_type)} ${esc(c.criteria.daypart || '')}` : ''}</p>
       <ol class="pl-items plain">${c.songs.map(x => `<li data-song="${esc(x.song_id)}" role="button" tabindex="0"><span class="pl-song"><b>${esc(x.title)}</b> <span class="pl-artist">${esc(x.artist || '')}</span></span></li>`).join('')}</ol></details>`;
     }).join('')
-      || '<div class="empty"><h2>No groups yet</h2><p>Groups appear once there are plays to group. Plays from the Spotify app on this laptop are read every 30 minutes.</p></div>';
+      || `<div class="empty"><h2>No groups yet</h2><p>Groups appear once there are plays to group. ${isOwner() ? 'Plays from the Spotify app on this laptop are read every 30 minutes.' : 'Your Spotify plays are read every 30 minutes.'}</p></div>`;
   }
   $('#auto-btn').addEventListener('click', async () => {
     const btn = $('#auto-btn'), st = $('#auto-status');
@@ -700,14 +701,14 @@ document.addEventListener('DOMContentLoaded', () => {
       takeRemoved(r);
       const poll = s.last_recently_played_poll, imp = s.last_mpris_import;
       $('#spotify-state').innerHTML = `
-        <div><dt>Login on this machine</dt><dd><b>${s.spotify_login_stored ? 'Stored' : 'None'}</b><span>${s.spotify_login_stored ? 'background checks can run' : 'background checks cannot run'}</span></dd></div>
+        <div><dt>Spotify login kept here</dt><dd><b>${s.spotify_login_stored ? 'Stored' : 'None'}</b><span>${s.spotify_login_stored ? 'background checks can run' : 'background checks cannot run'}</span></dd></div>
         <div><dt>Likes check</dt><dd><b>${r.watch.last_check ? esc(ago(r.watch.last_check)) : 'never'}</b><span>${r.watch.last_check ? `${num(r.watch.guarding)} liked songs, nightly at 00:00` : 'log in to take the first one'}</span></dd></div>
         <div><dt>Recent plays from Spotify</dt><dd><b>${poll ? esc(ago(poll.at)) : 'never'}</b><span>read every 30 minutes</span></dd></div>
-        <div><dt>Plays on this laptop</dt><dd><b>${imp ? esc(ago(imp.at)) : 'never'}</b><span>read every 30 minutes</span></dd></div>`;
+        ${isOwner() ? `<div><dt>Plays on this laptop</dt><dd><b>${imp ? esc(ago(imp.at)) : 'never'}</b><span>read every 30 minutes</span></dd></div>` : ''}`;
       if ($('#login-title')) $('#login-title').textContent = s.spotify_login_stored ? 'This browser tab is not logged in' : 'Not connected to Spotify';
       if (el) el.textContent = s.spotify_login_stored
         ? 'The stored login keeps the nightly check and the agent working. Logging in here as well shows your live liked list on this page.'
-        : 'No Spotify login is stored on this machine.';
+        : 'No Spotify login is stored for you yet.';
     } catch { if (el) el.textContent = ''; }
   }
 

@@ -13,6 +13,7 @@
 //                 (with SONGS_DB=':memory:' and no SONGS_USERS_DIR, each person gets an in-memory DB: tests)
 // Server routes never use the module-level owner functions for a request: they use req.store.
 const { DatabaseSync } = require('node:sqlite');
+const { execFile } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 const moment = require('moment');
@@ -170,14 +171,26 @@ function createStore(storePath) {
   const now = () => moment().format();
 
   // Read-only SQL for the playlist agent: SELECT/WITH only, never the kv table (it holds the Spotify login).
-  let roDb = null;
+  // Runs in a child process (agent-sql.js) with a row limit and a deadline; the child is killed when
+  // the deadline passes, so no query can block or crash the server. Returns a Promise.
   function agentQuery(sql, limit = 300) {
     const q = String(sql || '').trim().replace(/;+\s*$/, '');
-    if (!/^(select|with)\b/i.test(q)) throw Object.assign(new Error('Only SELECT / WITH queries are allowed.'), { status: 400 });
-    if (/\bkv\b/i.test(q) || q.includes(';')) throw Object.assign(new Error('That table is not available, and only one statement is allowed.'), { status: 400 });
-    if (!roDb) roDb = new DatabaseSync(dbPath || ownerPath(), { readOnly: true });
-    const rows = roDb.prepare(q).all();
-    return { rows: rows.slice(0, limit), total_rows: rows.length, truncated: rows.length > limit };
+    const bad = m => Promise.reject(Object.assign(new Error(m), { status: 400 }));
+    if (!/^(select|with)\b/i.test(q)) return bad('Only SELECT / WITH queries are allowed.');
+    if (/\bkv\b/i.test(q) || q.includes(';')) return bad('That table is not available, and only one statement is allowed.');
+    const ms = Number(process.env.SONGS_AGENT_SQL_TIMEOUT_MS || 10000);
+    return new Promise((resolve, reject) => {
+      const child = execFile(process.execPath, ['--disable-warning=ExperimentalWarning', '--max-old-space-size=256',
+        path.join(__dirname, 'agent-sql.js'), dbPath || ownerPath(), String(limit)],
+      { timeout: ms, killSignal: 'SIGKILL', maxBuffer: 32 * 1024 * 1024 }, (err, stdout) => {
+        let out = null;
+        try { out = JSON.parse(stdout); } catch { /* killed or crashed */ }
+        if (out && !out.error && !err) return resolve(out);
+        if (err && err.killed) return reject(Object.assign(new Error(`The query ran longer than ${Math.round(ms / 1000)} seconds and was stopped. Narrow it (filter, aggregate, no unbounded recursion).`), { status: 400 }));
+        reject(Object.assign(new Error((out && out.error) || 'The query failed.'), { status: 400 }));
+      });
+      child.stdin.end(q);
+    });
   }
 
   // ---------- songs ----------

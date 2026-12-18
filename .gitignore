@@ -7,4 +7,5 @@ data/
 *.db-*
 server.log
 progress_actual.md
+__pycache__/
 replit_downloaded_working_project/
