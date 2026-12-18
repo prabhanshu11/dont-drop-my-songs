@@ -140,7 +140,7 @@ function createApp({ registry } = {}) {
     next();
   };
   const needOwner = (req, res, next) => {
-    if (!req.session || req.session.role !== 'owner') return res.status(403).json({ error: 'Only the owner can do this. Ask is switched off for guests for now.' });
+    if (!req.session || req.session.role !== 'owner') return res.status(403).json({ error: req.path === '/api/playlists/prompt' ? 'Ask is switched off for guests for now.' : 'Only the owner can do this.' });
     req.store = owner;
     next();
   };
@@ -350,18 +350,20 @@ function createApp({ registry } = {}) {
   app.get('/owner/requests/:id', ownerPage, (req, res) => {
     const r = reg.getRequest(reqId(req.params.id));
     if (!r) return res.status(404).type('html').send(pages.listPage(BASE_PATH, reg.listRequests(), { slots: reg.slots() }));
-    res.type('html').send(pages.requestPage(BASE_PATH, r, { csrf: req.csrf, slots: reg.slots(), job: reg.lastJob(r.id), flash: req.query.done ? String(req.query.done).slice(0, 200) : '' }));
+    // ?done= is a code, never text: a crafted link cannot put words on his page.
+    res.type('html').send(pages.requestPage(BASE_PATH, r, { csrf: req.csrf, slots: reg.slots(), job: reg.lastJob(r.id), flash: DONE_WORDS[req.query.done] || '' }));
   });
 
   const ACTIONS = { approve: id => reg.approve(id), decline: id => reg.decline(id), retry: id => reg.retry(id) };
-  const DONE_WORDS = { approve: 'Approved. The worker adds them on Spotify next.', decline: 'Declined.', retry: 'Queued again for the worker.' };
+  const DONE_WORDS = { approve: 'Approved. The worker adds them on Spotify next.', decline: 'Declined.', retry: 'Queued again for the worker.',
+    refused: 'Not done: the request changed since this page was loaded, or all places on Spotify\'s list are used. Its status is above.' };
   app.post('/owner/requests/:id/:action', (req, res) => {
     if (!req.session || req.session.role !== 'owner') return res.status(403).type('text').send('Owner only.');
     const id = reqId(req.params.id), act = ACTIONS[req.params.action];
     if (!id || !act) return res.status(404).type('text').send('No such action.');
-    let msg;
-    try { act(id); msg = DONE_WORDS[req.params.action]; } catch (e) { msg = `Not done: ${e.message}`; }
-    res.redirect(303, `${BASE_PATH}/owner/requests/${id}?done=${encodeURIComponent(msg)}`);
+    let code = req.params.action;
+    try { act(id); } catch (e) { console.error(`owner ${code} #${id}: ${e.message}`); code = 'refused'; }
+    res.redirect(303, `${BASE_PATH}/owner/requests/${id}?done=${code}`);
   });
 
   // ---------- owner: People (JSON for the app's People section) ----------

@@ -90,4 +90,8 @@ ISC
 - **LLM**: everything goes through `llm.js`. `LLM_BACKEND=claude-cli` (default, `claude -p`,
   `LLM_MODEL=haiku`), `anthropic` (needs `ANTHROPIC_API_KEY`), `fake` (tests). Calls are logged in `llm_calls`.
 - Tests: `npm test` (synthetic fixture, in-memory DB). Browser check: `uv run tests/browser_verify.py notes|ask|auto`. Add `--width 390` for the phone layout. Screenshots of every view (phone and laptop, light and dark, no Claude call, read-only): `uv run tests/ui_screenshots.py`.
+- Multi-user (2026-12-18, `feature/multi-user-1218`): Spotify login per person, a separate database per
+  person (`data/users/<spotify_id>.db`), access requests approved by him and carried out on Spotify's
+  User Management page by a worker. Env vars, nginx, routes and the worker contract: `deploy/README.md`.
+  Tests: `npm test` (includes `tests/multiuser.test.js`, mock Spotify). Screens: `tests/multiuser_screenshots.py`.
 - Interface (2026-12-11, `feature/ui-1211`): plain HTML/CSS/JS, no icon font, no CDN. Five sections (Library, Ask, Automatic, Playlists, Spotify); a bottom bar on narrow screens; Auto/Light/Dark theme. Colours are tokens at the top of `public/styles.css`.
