@@ -1,0 +1,35 @@
+#!/usr/bin/env node
+// The worker's side of approvals, for the browser agent that edits Spotify's User Management.
+// Talks to the app on this machine only (the endpoints refuse anything that came through a proxy).
+//
+//   songs-approvals next                     lease the oldest job; prints {"id","kind","name","email"}
+//                                            (kind add | remove). Exit 3 when there is none.
+//   songs-approvals done <id> ["detail"]     the add/remove worked on Spotify
+//   songs-approvals fail <id> "<detail>"     it did not; detail says why (shown to him)
+//
+// Env: SONGS_WORKER_TOKEN (required), SONGS_URL (default http://127.0.0.1:51912).
+// A lease lasts 10 minutes; a job not reported by then goes back to the queue.
+const [cmd, id, ...rest] = process.argv.slice(2);
+const base = (process.env.SONGS_URL || 'http://127.0.0.1:51912').replace(/\/+$/, '');
+const token = process.env.SONGS_WORKER_TOKEN || '';
+const usage = () => { console.error('usage: songs-approvals next | done <id> ["detail"] | fail <id> "<detail>"'); process.exit(2); };
+if (!token) { console.error('SONGS_WORKER_TOKEN is not set'); process.exit(2); }
+
+async function main() {
+  const headers = { 'x-worker-token': token, 'content-type': 'application/json' };
+  if (cmd === 'next') {
+    const r = await fetch(`${base}/api/worker/next-approval`, { headers });
+    if (r.status === 204) { console.log('none'); process.exit(3); }
+    const t = await r.text();
+    console.log(t);
+    process.exit(r.ok ? 0 : 1);
+  }
+  if ((cmd === 'done' || cmd === 'fail') && /^\d+$/.test(id || '')) {
+    if (cmd === 'fail' && !rest.length) usage();
+    const r = await fetch(`${base}/api/worker/approval/${id}`, { method: 'POST', headers, body: JSON.stringify({ ok: cmd === 'done', detail: rest.join(' ') }) });
+    console.log(await r.text());
+    process.exit(r.ok ? 0 : 1);
+  }
+  usage();
+}
+main().catch(e => { console.error(e.message); process.exit(1); });

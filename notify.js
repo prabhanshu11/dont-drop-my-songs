@@ -1,0 +1,74 @@
+// Tell him about access requests. Runs $SONGS_NOTIFY_CMD with the message as its LAST argument,
+// never through a shell. The variable is a JSON array (["/path/tg-send", "--plain"]) or a plain
+// space-separated command line (no quoting rules: arguments with spaces need the JSON form).
+// Unset = the message is only logged.
+//
+// What a guest typed (name, email, note) is cleaned before it goes in: no control characters or
+// newlines, no characters Telegram Markdown/HTML would read as markup, and bounded length. The
+// message is one argv element, so nothing typed can become another argument.
+const { spawn } = require('child_process');
+
+function command() {
+  const raw = (process.env.SONGS_NOTIFY_CMD || '').trim();
+  if (!raw) return null;
+  if (raw.startsWith('[')) {
+    const a = JSON.parse(raw);
+    if (!Array.isArray(a) || !a.length || !a.every(x => typeof x === 'string')) throw new Error('SONGS_NOTIFY_CMD JSON must be an array of strings');
+    return a;
+  }
+  return raw.split(/\s+/);
+}
+
+// Guest text -> one plain line: control characters, line/paragraph separators and Telegram
+// markup characters go; < and > become the single angle quotes. Built from a string so the
+// separators stay escapes in this file.
+const CONTROL = new RegExp('[\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]+', 'g');
+function clean(s, max = 300) {
+  return String(s ?? '')
+    .replace(CONTROL, ' ')
+    .replace(/</g, '‹').replace(/>/g, '›')
+    .replace(/[*_`~|\\[\]()#]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, max);
+}
+
+let lastRun = Promise.resolve();
+const sent = [];   // tests read this
+
+function notify(message) {
+  sent.push(message);
+  console.log('[notify]', message.replace(/\n/g, ' | '));
+  let argv;
+  try { argv = command(); } catch (e) { console.error('[notify] bad SONGS_NOTIFY_CMD:', e.message); return Promise.resolve(false); }
+  if (!argv) return Promise.resolve(false);
+  lastRun = new Promise(resolve => {
+    const child = spawn(argv[0], [...argv.slice(1), message], { shell: false, stdio: ['ignore', 'ignore', 'pipe'], timeout: 30000 });
+    let err = '';
+    child.stderr.on('data', d => { err += d; });
+    child.on('error', e => { console.error('[notify] failed to start:', e.message); resolve(false); });
+    child.on('close', code => { if (code) console.error(`[notify] exit ${code}: ${err.slice(0, 300)}`); resolve(code === 0); });
+  });
+  return lastRun;
+}
+
+const link = id => `${(process.env.PUBLIC_URL || '').replace(/\/+$/, '')}/owner/requests/${Number(id)}`;
+
+function requestCreated(r) {
+  return notify([
+    'Songs: new access request',
+    `Name: ${clean(r.name, 60)}`,
+    `Spotify email: ${clean(r.email, 120)}`,
+    r.note ? `Note: ${clean(r.note, 300)}` : 'Note: none',
+    `Approve or decline: ${link(r.id)}`,
+  ].join('\n'));
+}
+function jobFinished(kind, r, ok) {
+  const who = `${clean(r.name, 60)} (${clean(r.email, 120)})`;
+  const what = kind === 'remove'
+    ? (ok ? `removed from the Spotify list: ${who}` : `removing ${who} from the Spotify list FAILED: ${clean(r.detail, 200)}`)
+    : (ok ? `${who} is active (added on Spotify)` : `adding ${who} on Spotify FAILED: ${clean(r.detail, 200)}`);
+  return notify(`Songs: ${what}\n${link(r.id)}`);
+}
+
+module.exports = { notify, requestCreated, jobFinished, clean, command, sent, last: () => lastRun };

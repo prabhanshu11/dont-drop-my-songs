@@ -1,570 +1,631 @@
 require('dotenv').config();
+// Don't Drop My Songs, multi-user (2026-12-18).
+//
+// The app is reachable from the internet (nginx lets everyone reach /songs/), so the app itself is
+// the gate. Every route is in one of these groups (the full table is in deploy/README.md):
+//   public          the page, /api/me, Spotify login, the access-request form and its status
+//   any logged-in   their own library: req.store is the session's own database, never a client value
+//   owner only      Ask (it spends his Claude limits), imports, the approval pages, People
+//   agent / worker  loopback only, with a one-run or configured token, never through the proxy
+//
+// Sessions: random id in a signed HttpOnly SameSite=Lax cookie, only its SHA-256 stored (registry.js).
+// CSRF: every POST/PUT/DELETE carries X-CSRF-Token (or a _csrf form field) = HMAC(secret, session id).
 const express = require('express');
-const axios = require('axios');
-const cors = require('cors');
 const path = require('path');
+const crypto = require('crypto');
 const querystring = require('querystring');
 const schedule = require('node-schedule');
 const moment = require('moment');
-const db = require('./database');
+const database = require('./database');
+const { openRegistry } = require('./registry');
+const spotify = require('./spotify');
+const jobs = require('./jobs');
+const notify = require('./notify');
 const importers = require('./importers');
 const playlists = require('./playlists');
+const agent = require('./agent');
+const pages = require('./owner-pages');
 
-const app = express();
-// Spotify only accepts a 127.0.0.1 callback, and the browser keeps drafts per address:
-// send anyone who opens the localhost address to the 127.0.0.1 one so there is a single address.
-app.use((req, res, next) => {
-  if (req.hostname === 'localhost') return res.redirect(307, 'http://127.0.0.1:' + (process.env.PORT || 51912) + req.originalUrl);
-  next();
-});
+const LOOPBACK = ['127.0.0.1', '::1', '::ffff:127.0.0.1'];
+const SPOTIFY_ID_RE = database.SPOTIFY_ID_RE;
+const NAME_RE = /^\p{L}[\p{L}\p{M} .'\-]{1,59}$/u;
+const EMAIL_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._%+-]{0,62}[A-Za-z0-9_%+-])?@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.[A-Za-z]{2,24}$/;
+const REPLAY_MS = 10 * 60 * 1000;
 
-const PORT = process.env.PORT || 51912;
-const CLIENT_ID = process.env.CLIENT_ID;
-const CLIENT_SECRET = process.env.CLIENT_SECRET;
-// Login without a client secret (Authorization Code with PKCE): used whenever .env has no real secret.
-// The Client ID is public; the per-login verifier below takes the secret's place.
-const crypto = require('crypto');
-const HAS_SECRET = !!CLIENT_SECRET && !/^your_/.test(CLIENT_SECRET);
-const pkceVerifiers = new Map(); // state -> { verifier, at }
-const tokenAuth = (extra) => HAS_SECRET
-  ? { data: extra, headers: { 'Authorization': 'Basic ' + Buffer.from(CLIENT_ID + ':' + CLIENT_SECRET).toString('base64'), 'Content-Type': 'application/x-www-form-urlencoded' } }
-  : { data: { ...extra, client_id: CLIENT_ID }, headers: { 'Content-Type': 'application/x-www-form-urlencoded' } };
-const REDIRECT_URI = process.env.REDIRECT_URI;
-// When the app is shown under a path of a website (e.g. /songs), redirects go back to that path.
-const BASE_PATH = (process.env.BASE_PATH || '').replace(/\/+$/, '');
-
-// Middleware
-app.use(cors({
-  origin: '*',
-  methods: ['GET', 'POST', 'PUT'],
-  credentials: true
-}));
-app.use(express.static(path.join(__dirname, 'public')));
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
-
-// Generate a random string for state parameter
-const generateRandomString = (length) => {
-  let text = '';
-  const possible = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-  for (let i = 0; i < length; i++) {
-    text += possible.charAt(Math.floor(Math.random() * possible.length));
-  }
-  return text;
-};
-
-// Routes
-app.get('/', (req, res) => {
-  res.sendFile(path.join(__dirname, 'public', 'index.html'));
-});
-
-// Login route to initiate Spotify authorization
-app.get('/login', (req, res) => {
-  const state = generateRandomString(16);
-  // playlist-modify-private: only used when he presses "Push to Spotify" on a saved playlist.
-  const scope = 'user-library-read user-read-private user-read-email user-read-recently-played playlist-modify-private';
-
-  console.log('Redirecting to Spotify authorization with:');
-  console.log('Client ID:', CLIENT_ID);
-  console.log('Redirect URI:', REDIRECT_URI);
-
-  const params = {
-    response_type: 'code',
-    client_id: CLIENT_ID,
-    scope: scope,
-    redirect_uri: REDIRECT_URI,
-    state: state,
-    show_dialog: true
-  };
-  if (!HAS_SECRET) {
-    const verifier = crypto.randomBytes(48).toString('base64url');
-    for (const [k, v] of pkceVerifiers) if (Date.now() - v.at > 15 * 60 * 1000) pkceVerifiers.delete(k);
-    pkceVerifiers.set(state, { verifier, at: Date.now() });
-    params.code_challenge_method = 'S256';
-    params.code_challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
-  }
-  res.redirect('https://accounts.spotify.com/authorize?' + querystring.stringify(params));
-});
-
-// Callback route after Spotify authorization
-app.get('/callback', async (req, res) => {
-  console.log('Received callback from Spotify');
-  const code = req.query.code || null;
-  const state = req.query.state || null;
-  const error = req.query.error || null;
-
-  if (error) {
-    console.error('Error returned from Spotify:', error);
-    res.redirect(BASE_PATH + '/#' +
-      querystring.stringify({
-        error: error
-      }));
-    return;
-  }
-
-  if (state === null) {
-    console.error('State mismatch in callback');
-    res.redirect(BASE_PATH + '/#' +
-      querystring.stringify({
-        error: 'state_mismatch'
-      }));
-    return;
-  }
-
-  try {
-    console.log('Received code from Spotify, attempting to exchange for token');
-    console.log('Redirect URI being used:', REDIRECT_URI);
-
-    // Exchange authorization code for access token
-    const exchange = { code: code, redirect_uri: REDIRECT_URI, grant_type: 'authorization_code' };
-    if (!HAS_SECRET) {
-      const kept = pkceVerifiers.get(state);
-      pkceVerifiers.delete(state);
-      if (!kept) throw new Error('This login was started before the server restarted. Press Login with Spotify again.');
-      exchange.code_verifier = kept.verifier;
-    }
-    const auth = tokenAuth(exchange);
-    const tokenResponse = await axios({
-      method: 'post',
-      url: 'https://accounts.spotify.com/api/token',
-      data: querystring.stringify(auth.data),
-      headers: auth.headers
-    });
-
-    console.log('Successfully obtained token from Spotify');
-    const { access_token, refresh_token } = tokenResponse.data;
-
-    // Redirect to the frontend with tokens as URL parameters
-    res.redirect(BASE_PATH + '/#' +
-      querystring.stringify({
-        access_token: access_token,
-        refresh_token: refresh_token
-      }));
-  } catch (error) {
-    console.error('Error exchanging code for token:', error.message);
-    if (error.response) {
-      console.error('Error response data:', error.response.data);
-      console.error('Error response status:', error.response.status);
-    }
-    res.redirect(BASE_PATH + '/#' +
-      querystring.stringify({
-        error: 'invalid_token'
-      }));
-  }
-});
-
-// Helper function to fetch all liked tracks with pagination
-async function fetchAllLikedTracks(access_token) {
-  let allTracks = [];
-  let expectedTotal = null;
-  let nextUrl = 'https://api.spotify.com/v1/me/tracks?limit=50';
-
-  while (nextUrl) {
-    try {
-      const response = await axios.get(nextUrl, {
-        headers: {
-          'Authorization': `Bearer ${access_token}`
-        }
-      });
-
-      allTracks = [...allTracks, ...response.data.items];
-      console.log(`Fetched ${response.data.items.length} tracks, total so far: ${allTracks.length}`);
-      if (typeof response.data.total === 'number') expectedTotal = response.data.total;
-
-      // Check if there are more tracks to fetch
-      nextUrl = response.data.next;
-    } catch (error) {
-      console.error('Error fetching tracks:', error.message);
-      throw error;
-    }
-  }
-
-  // A short list must never be saved as a check: every missing song would be
-  // reported as removed. Spotify states the total on each page; refuse a mismatch.
-  if (expectedTotal !== null && allTracks.length !== expectedTotal) {
-    throw new Error(`Incomplete liked-songs fetch: got ${allTracks.length} of ${expectedTotal}; check not saved`);
-  }
-
-  return allTracks;
+function safeEqual(a, b) {
+  const ha = crypto.createHash('sha256').update(String(a)).digest();
+  const hb = crypto.createHash('sha256').update(String(b)).digest();
+  return crypto.timingSafeEqual(ha, hb) && String(a) === String(b);
 }
 
-// API endpoint to get user's liked tracks
-app.get('/api/liked-tracks', async (req, res) => {
-  console.log('Received request to /api/liked-tracks');
-  const { access_token, snapshot_id } = req.query;
+function createApp({ registry } = {}) {
+  const app = express();
+  const owner = database.owner;
+  owner.initializeDatabase();
+  const reg = registry || openRegistry();
+  const BASE_PATH = (process.env.BASE_PATH || '').replace(/\/+$/, '');
+  const COOKIE_PATH = BASE_PATH || '/';
+  const REDIRECT_URI = process.env.REDIRECT_URI;
+  const background = new Set();            // promises of work started by a request (tests await them)
+  const inBackground = (label, fn) => {
+    const p = Promise.resolve().then(fn).catch(e => console.error(`${label}:`, e.message)).finally(() => background.delete(p));
+    background.add(p);
+  };
+  app.locals.background = background;
+  app.locals.registry = reg;
 
-  if (!access_token && !snapshot_id) {
-    console.error('No access token or snapshot ID provided');
-    return res.status(401).json({ error: 'Access token or snapshot ID is required' });
+  let SECRET = process.env.SESSION_SECRET;
+  if (!SECRET) {
+    SECRET = owner.kvGet('session_secret');
+    if (!SECRET) { SECRET = crypto.randomBytes(32).toString('base64url'); owner.kvSet('session_secret', SECRET); }
   }
+  const hmac = v => crypto.createHmac('sha256', SECRET).update(v).digest('base64url');
+  const sign = v => `${v}.${hmac(v)}`;
+  const unsign = s => {
+    if (typeof s !== 'string') return null;
+    const i = s.lastIndexOf('.');
+    if (i < 1) return null;
+    const v = s.slice(0, i);
+    return safeEqual(s.slice(i + 1), hmac(v)) ? v : null;
+  };
+  const cookies = req => Object.fromEntries(String(req.headers.cookie || '').split(';').map(c => c.trim()).filter(Boolean)
+    .map(c => { const i = c.indexOf('='); return i < 0 ? [c, ''] : [c.slice(0, i), decodeURIComponent(c.slice(i + 1))]; }));
+  const cookieOpts = (req, maxAge) => ({ httpOnly: true, sameSite: 'lax', secure: req.secure || process.env.COOKIE_SECURE === '1', path: COOKIE_PATH, ...(maxAge ? { maxAge } : {}) });
+  const csrfFor = id => hmac(`csrf:${id}`);
 
-  // If snapshot_id is provided, return tracks from the database
-  if (snapshot_id) {
-    try {
-      const tracks = db.getTracksForSnapshot(snapshot_id);
-      return res.json({ items: tracks, total: tracks.length });
-    } catch (error) {
-      console.error('Error fetching tracks from database:', error.message);
-      return res.status(500).json({ error: 'Failed to fetch tracks from database' });
-    }
-  }
+  // nginx reaches the app through an SSH tunnel from 127.0.0.1: only then are X-Forwarded-* believed.
+  app.set('trust proxy', 'loopback');
+  app.disable('x-powered-by');
 
-  // Otherwise, fetch tracks from Spotify API
-  try {
-    console.log('Fetching all liked tracks from Spotify API');
-    const allTracks = await fetchAllLikedTracks(access_token);
+  // Spotify only accepts a 127.0.0.1 callback, and the browser keeps drafts per address:
+  // send anyone who opens the localhost address to the 127.0.0.1 one so there is a single address.
+  app.use((req, res, next) => {
+    if (req.hostname === 'localhost') return res.redirect(307, 'http://127.0.0.1:' + (process.env.PORT || 51912) + req.originalUrl);
+    next();
+  });
 
-    console.log(`Successfully fetched all liked tracks: ${allTracks.length} tracks`);
-
-    // Check if we should save a snapshot
-    const shouldSaveSnapshot = db.isMoreThan24HoursSinceLastSnapshot() || !db.wasSnapshotTakenToday();
-
-    if (shouldSaveSnapshot) {
-      console.log('Saving new snapshot of tracks');
-      const snapshot = db.saveSnapshot(allTracks);
-      console.log(`Saved snapshot #${snapshot.snapshotId} with ${snapshot.totalTracks} tracks`);
-    } else {
-      console.log('Skipping snapshot, already taken today or less than 24 hours since last one');
-    }
-
-    res.json({ items: allTracks, total: allTracks.length });
-  } catch (error) {
-    console.error('Error fetching liked tracks:', error.message);
-
-    if (error.response) {
-      console.error('Error response status:', error.response.status);
-      console.error('Error response data:', JSON.stringify(error.response.data));
-
-      // Return the actual error from Spotify
-      return res.status(error.response.status).json({
-        error: 'Failed to fetch liked tracks',
-        spotify_error: error.response.data
-      });
-    }
-
-    res.status(500).json({ error: 'Failed to fetch liked tracks' });
-  }
-});
-
-// API endpoint to get all snapshots
-app.get('/api/snapshots', (req, res) => {
-  try {
-    const snapshots = db.getAllSnapshots();
-    res.json(snapshots);
-  } catch (error) {
-    console.error('Error fetching snapshots:', error.message);
-    res.status(500).json({ error: 'Failed to fetch snapshots' });
-  }
-});
-
-// History Test Endpoint
-app.get('/api/history-test', async (req, res) => {
-  const { access_token } = req.query;
-
-  if (!access_token) {
-    return res.status(401).json({ error: 'Access token is required' });
-  }
-
-  let allHistory = [];
-  let nextUrl = 'https://api.spotify.com/v1/me/player/recently-played?limit=50';
-
-  try {
-    console.log('Starting history fetch...');
-    while (nextUrl) {
-      const response = await axios.get(nextUrl, {
-        headers: { 'Authorization': `Bearer ${access_token}` }
-      });
-
-      const items = response.data.items;
-      if (!items || items.length === 0) break;
-
-      allHistory = [...allHistory, ...items];
-      console.log(`Fetched ${items.length} items. Total: ${allHistory.length}`);
-
-      nextUrl = response.data.next;
-    }
-
-    // Find oldest
-    let oldest = null;
-    if (allHistory.length > 0) {
-      oldest = allHistory[allHistory.length - 1].played_at;
-    }
-
-    res.json({
-      total_items: allHistory.length,
-      oldest_played_at: oldest,
-      oldest_human: oldest ? moment(oldest).format('YYYY-MM-DD HH:mm:ss') : null,
-      items_sample: allHistory.slice(0, 5) // Show first 5
+  app.use((req, res, next) => {
+    res.set({
+      'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; media-src https:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'",
+      'X-Content-Type-Options': 'nosniff',
+      'X-Frame-Options': 'DENY',
+      'Referrer-Policy': 'same-origin',
+      'Cross-Origin-Opener-Policy': 'same-origin',
+      'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
     });
+    if (/^\/(api|owner|login|callback|logout)/.test(req.path)) res.set('Cache-Control', 'no-store');
+    next();
+  });
 
-  } catch (error) {
-    console.error('Error fetching history:', error.message);
-    if (error.response) {
-      console.error(error.response.data);
-      return res.status(error.response.status).json(error.response.data);
+  app.use(express.static(path.join(__dirname, 'public'), { index: 'index.html' }));
+  app.use(express.json({ limit: '200kb' }));
+  app.use(express.urlencoded({ extended: false, limit: '20kb' }));
+
+  // Who is asking: req.session (owner | user | visitor) and, for owner/user, req.store = their library.
+  app.use((req, res, next) => {
+    const c = cookies(req);
+    req.sid = unsign(c.ddms_sid);
+    req.session = req.sid ? reg.getSession(req.sid) : null;
+    if (!req.session) req.sid = null;
+    req.anon = unsign(c.ddms_anon);
+    req.csrf = csrfFor(req.sid || req.anon || '-');
+    next();
+  });
+
+  // CSRF on every state change. Agent and worker calls are token-authenticated and loopback-only instead.
+  app.use((req, res, next) => {
+    if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return next();
+    if (req.path.startsWith('/api/worker/') || req.path.startsWith('/api/agent/')) return next();
+    const sent = req.get('x-csrf-token') || (req.body && req.body._csrf) || '';
+    if (!(req.sid || req.anon) || !safeEqual(sent, req.csrf)) return res.status(403).json({ error: 'This page is out of date. Reload it and try again.' });
+    next();
+  });
+
+  const wrap = fn => async (req, res, next) => {
+    try { await fn(req, res, next); } catch (e) {
+      console.error(`${req.method} ${req.path}:`, e.message);
+      if (res.headersSent) return;
+      const status = e.status || (e.response && e.response.status) || 500;
+      res.status(status >= 400 && status < 600 ? status : 500).json({ error: status >= 500 && !e.status ? 'Something went wrong on the server.' : e.message });
     }
-    res.status(500).json({ error: error.message });
+  };
+  const isMember = s => s && (s.role === 'owner' || s.role === 'user');
+  function storeOf(s) {
+    if (s.role === 'owner') return owner;
+    return database.forUser(s.spotify_id);
   }
-});
+  const needUser = (req, res, next) => {
+    if (!isMember(req.session)) return res.status(401).json({ error: 'Log in with Spotify first.' });
+    try { req.store = storeOf(req.session); } catch (e) { return res.status(403).json({ error: 'No library for this login.' }); }
+    next();
+  };
+  const needOwner = (req, res, next) => {
+    if (!req.session || req.session.role !== 'owner') return res.status(403).json({ error: 'Only the owner can do this. Ask is switched off for guests for now.' });
+    req.store = owner;
+    next();
+  };
+  // Relative app paths only: "/owner/requests/3". Never "//host", a scheme, or a backslash.
+  const safeNext = n => (typeof n === 'string' && /^\/(?![/\\])[A-Za-z0-9/_\-.?=&%#]*$/.test(n) && !n.includes('\\') ? n : '/');
+  const ownerPage = (req, res, next) => {
+    if (req.session && req.session.role === 'owner') return next();
+    res.redirect(BASE_PATH + '/owner-login?next=' + encodeURIComponent(safeNext(req.originalUrl)));
+  };
 
-// Initialize the database
-db.initializeDatabase();
+  function startSession(req, res, fields) {
+    if (req.sid) reg.deleteSession(req.sid);           // a new id at every login: no fixation
+    const sid = reg.createSession(fields);
+    res.cookie('ddms_sid', sign(sid), cookieOpts(req, 30 * 864e5));
+    req.sid = sid;
+    return sid;
+  }
 
-// Function to refresh token using refresh token
-async function refreshAccessToken(refresh_token) {
-  try {
-    const auth = tokenAuth({ grant_type: 'refresh_token', refresh_token: refresh_token });
-    const response = await axios({
-      method: 'post',
-      url: 'https://accounts.spotify.com/api/token',
-      data: querystring.stringify(auth.data),
-      headers: auth.headers
-    });
+  // ---------- public ----------
 
-    // Without a client secret Spotify hands out a new refresh token on each use; keep the newest one.
-    if (response.data.refresh_token && response.data.refresh_token !== refresh_token) {
-      if (refresh_token === latestRefreshToken) {
-        latestRefreshToken = response.data.refresh_token;
-        db.kvSet('spotify_refresh_token', latestRefreshToken);
+  app.get('/api/me', (req, res) => {
+    if (!req.sid && !req.anon) {
+      req.anon = crypto.randomBytes(18).toString('base64url');
+      res.cookie('ddms_anon', sign(req.anon), cookieOpts(req, 365 * 864e5));
+      req.csrf = csrfFor(req.anon);
+    }
+    const s = req.session;
+    let user = null;
+    if (isMember(s)) {
+      const u = s.spotify_id ? reg.getUser(s.spotify_id) : null;
+      user = { role: s.role, name: (u && u.display_name) || (s.role === 'owner' ? 'Owner' : s.spotify_id), via: s.via,
+        spotify_connected: spotify.hasLogin(storeOf(s)) };
+    }
+    res.json({ user, csrf: req.csrf, visitor: s && s.role === 'visitor' ? (s.prefill || {}) : null, slots: reg.slots(), ask_enabled: !!(s && s.role === 'owner') });
+  });
+
+  app.post('/logout', (req, res) => {
+    if (req.sid) reg.deleteSession(req.sid);
+    res.clearCookie('ddms_sid', cookieOpts(req));
+    res.json({ ok: true });
+  });
+
+  // Owner's way in without Spotify: nginx puts this one path behind the website's GitHub login and
+  // adds X-Songs-Owner. nginx must also strip any X-Songs-Owner a client sends.
+  app.get('/owner-login', (req, res) => {
+    const want = process.env.OWNER_PROXY_SECRET;
+    const got = req.get('x-songs-owner');
+    if (!want || !got || !safeEqual(got, want)) return res.status(403).type('text').send('Owner login is only available through the website login.');
+    const ownerId = process.env.OWNER_SPOTIFY_ID || owner.kvGet('owner_spotify_id') || null;
+    startSession(req, res, { spotify_id: ownerId, role: 'owner', via: 'owner-header' });
+    res.redirect(BASE_PATH + safeNext(req.query.next));
+  });
+
+  app.get('/login', (req, res) => {
+    const state = crypto.randomBytes(16).toString('base64url');
+    const nonce = crypto.randomBytes(24).toString('base64url');   // binds this login to this browser
+    // playlist-modify-private: only used when someone presses "Push to Spotify" on a saved playlist.
+    const scope = 'user-library-read user-read-private user-read-email user-read-recently-played playlist-modify-private';
+    const params = { response_type: 'code', client_id: spotify.CLIENT_ID(), scope, redirect_uri: REDIRECT_URI, state, show_dialog: true };
+    let verifier = null;
+    if (!spotify.HAS_SECRET()) {
+      verifier = crypto.randomBytes(48).toString('base64url');
+      params.code_challenge_method = 'S256';
+      params.code_challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+    }
+    reg.saveOauthState(state, nonce, verifier);
+    res.cookie('ddms_oauth', sign(nonce), cookieOpts(req, 15 * 60e3));
+    res.redirect(spotify.ACCOUNTS() + '/authorize?' + querystring.stringify(params));
+  });
+
+  async function ownerSpotifyId() {
+    if (process.env.OWNER_SPOTIFY_ID) return process.env.OWNER_SPOTIFY_ID;
+    const known = owner.kvGet('owner_spotify_id');
+    if (known) return known;
+    // The account that holds the existing data/songs.db login is his: ask Spotify whose it is.
+    if (spotify.hasLogin(owner)) {
+      const t = await spotify.accessToken(owner);
+      if (t) {
+        try {
+          const me = (await spotify.get('/v1/me', t)).data;
+          if (me && SPOTIFY_ID_RE.test(me.id || '')) { owner.kvSet('owner_spotify_id', me.id); return me.id; }
+        } catch (e) { console.error('owner id from the stored login:', e.message); }
       }
     }
-    return response.data.access_token;
-  } catch (error) {
-    console.error('Error refreshing token:', error.message);
     return null;
   }
-}
+  const refused = e => e && e.response && [401, 403].includes(e.response.status);
 
-// Store the latest refresh token (persisted in the DB kv table)
-let latestRefreshToken = db.kvGet('spotify_refresh_token');
-
-// Function to capture refresh token
-app.post('/api/store-refresh-token', (req, res) => {
-  const { refresh_token } = req.body;
-
-  if (!refresh_token) {
-    return res.status(400).json({ error: 'Refresh token is required' });
-  }
-
-  latestRefreshToken = refresh_token;
-  db.kvSet('spotify_refresh_token', refresh_token);   // persisted (data/ is gitignored) so polling survives restarts
-  console.log('Stored refresh token for scheduled updates');
-  pollRecentlyPlayed().catch(() => {});
-  res.json({ success: true });
-});
-
-// Schedule a job to run every 24 hours to update the snapshot
-const scheduledJob = schedule.scheduleJob('0 0 * * *', async () => {
-  console.log('Running scheduled snapshot update');
-
-  if (!latestRefreshToken) {
-    console.log('No refresh token available, skipping scheduled update');
-    return;
-  }
-
-  try {
-    // Refresh the access token
-    const access_token = await refreshAccessToken(latestRefreshToken);
-
-    if (!access_token) {
-      console.log('Failed to refresh access token, skipping scheduled update');
-      return;
+  // One code exchange per state. Returns what the browser should get; never throws.
+  async function exchange(req, row, code) {
+    try {
+      const tokens = await spotify.exchangeCode(code, REDIRECT_URI, row.verifier);
+      let me;
+      try { me = (await spotify.get('/v1/me', tokens.access_token)).data; } catch (e) {
+        if (refused(e)) return { ok: true, kind: 'visitor', prefill: {} };   // not on his Spotify app's list yet
+        throw e;
+      }
+      if (!me || !SPOTIFY_ID_RE.test(me.id || '')) return { ok: false, error: 'invalid_account' };
+      const prefill = { name: String(me.display_name || '').slice(0, 60), email: String(me.email || '').slice(0, 120) };
+      let ownerId = await ownerSpotifyId();
+      if (!ownerId && req.session && req.session.role === 'owner') { owner.kvSet('owner_spotify_id', me.id); ownerId = me.id; }
+      if (ownerId && me.id === ownerId) {
+        if (!owner.kvGet('owner_spotify_id')) owner.kvSet('owner_spotify_id', me.id);
+        spotify.storeLogin(owner, tokens);
+        reg.upsertUser({ spotify_id: me.id, role: 'owner', display_name: me.display_name, email: me.email });
+        inBackground('owner recently-played after login', () => jobs.pollRecent(owner));
+        return { ok: true, kind: 'owner', spotify_id: me.id };
+      }
+      const known = reg.getUser(me.id);
+      if (known && known.status === 'removed') return { ok: true, kind: 'visitor', prefill: { ...prefill, removed: true } };
+      try { await spotify.get('/v1/me/tracks?limit=1', tokens.access_token); } catch (e) {
+        if (refused(e)) return { ok: true, kind: 'visitor', prefill };
+        throw e;
+      }
+      const store = database.forUser(me.id);
+      spotify.storeLogin(store, tokens);              // the refresh token is kept here, server side, now
+      reg.upsertUser({ spotify_id: me.id, role: 'user', display_name: me.display_name, email: me.email });
+      inBackground(`first check for ${me.id}`, async () => {
+        if (!store.getLatestSnapshot()) {
+          try { const s = await jobs.checkLikes(store); reg.setUserCheck(me.id, true, `${s.totalTracks} liked songs`); } catch (e) { reg.setUserCheck(me.id, false, e.message); throw e; }
+        }
+        await jobs.pollRecent(store);
+      });
+      return { ok: true, kind: 'user', spotify_id: me.id };
+    } catch (e) {
+      console.error('Spotify login failed:', e.message, e.response ? JSON.stringify(e.response.data) : '');
+      return { ok: false, error: 'invalid_token' };
     }
-
-    // Fetch all tracks
-    const allTracks = await fetchAllLikedTracks(access_token);
-    console.log(`Scheduled update: Fetched ${allTracks.length} tracks`);
-
-    // Save a new snapshot
-    const snapshot = db.saveSnapshot(allTracks);
-    console.log(`Scheduled update: Saved snapshot #${snapshot.snapshotId} with ${snapshot.totalTracks} tracks`);
-  } catch (error) {
-    console.error('Error in scheduled update:', error.message);
   }
-});
 
-// ===================== Listening history, notes, playlists (2026-12-11) =====================
-
-const wrap = fn => async (req, res) => {
-  try { await fn(req, res); } catch (e) {
-    console.error(`${req.method} ${req.path}:`, e.message);
-    res.status(e.status || 500).json({ error: e.message });
-  }
-};
-
-// Spotify "recently played" (last 50 plays) -> listen_events. Polled every 30 min when a
-// refresh token is stored (he logs in once); idempotent, so overlaps are harmless.
-async function pollRecentlyPlayed() {
-  if (!latestRefreshToken) return { skipped: 'no refresh token: log in with Spotify once' };
-  const access_token = await refreshAccessToken(latestRefreshToken);
-  if (!access_token) return { skipped: 'refresh token rejected: log in with Spotify again' };
-  const r = await axios.get('https://api.spotify.com/v1/me/player/recently-played?limit=50', {
-    headers: { Authorization: `Bearer ${access_token}` },
-  });
-  const out = importers.importRecentlyPlayed(r.data.items);
-  db.kvSet('last_recently_played_poll', JSON.stringify({ at: moment().format(), ...out }));
-  console.log(`recently-played poll: ${out.added} new of ${out.seen}`);
-  return out;
-}
-
-function importLocalHistory() {
-  if (process.env.IMPORT_MPRIS === '0') return { skipped: 'IMPORT_MPRIS=0' };
-  const out = importers.importMprisHistory();
-  db.kvSet('last_mpris_import', JSON.stringify({ at: moment().format(), ...out }));
-  return out;
-}
-
-schedule.scheduleJob('*/30 * * * *', async () => {
-  try { importLocalHistory(); } catch (e) { console.error('mpris import:', e.message); }
-  try { await pollRecentlyPlayed(); } catch (e) { console.error('recently-played poll:', e.message); }
-});
-
-app.get('/api/library', wrap((req, res) => {
-  const songs = db.getLibrary({ source: req.query.source });
-  res.json({ songs, total: songs.length, listening: db.listenStats() });
-}));
-
-app.get('/api/dropped', wrap((req, res) => res.json(db.getDroppedSongs())));
-// Removed section: since when the archive has been watching, what each check found, and every
-// song that is gone from the likes with the two checks the removal fell between.
-app.get('/api/removed', wrap((req, res) => res.json({ ...db.getRemovalReport(), spotify_login_stored: !!latestRefreshToken })));
-
-app.get('/api/songs/:id', wrap((req, res) => {
-  const song = db.getSong(req.params.id);
-  if (!song) return res.status(404).json({ error: 'no such song' });
-  const events = db.getListenEvents().filter(e => e.song_id === song.id);
-  res.json({ song, notes: db.getNotes(song.id), playlists: db.getPlaylistsForSong(song.id), plays: events.map(e => ({ played_at: e.played_at, listened_s: e.listened_s, origin: e.origin })) });
-}));
-
-// mm:ss / m:ss / seconds / '' -> seconds or null
-function parsePos(v) {
-  if (v === undefined || v === null || v === '') return null;
-  if (typeof v === 'number') return Math.max(0, Math.round(v));
-  const m = String(v).trim().match(/^(\d+):([0-5]?\d)$/);
-  if (m) return Number(m[1]) * 60 + Number(m[2]);
-  if (/^\d+$/.test(String(v).trim())) return Number(v);
-  throw Object.assign(new Error(`track position "${v}" is not mm:ss`), { status: 400 });
-}
-
-app.get('/api/songs/:id/notes', wrap((req, res) => res.json(db.getNotes(req.params.id))));
-
-app.post('/api/songs/:id/notes', wrap((req, res) => {
-  if (!db.getSong(req.params.id)) return res.status(404).json({ error: 'no such song' });
-  const body = (req.body.body || '').trim();
-  if (!body) return res.status(400).json({ error: 'note is empty' });
-  res.json(db.addNote(req.params.id, body, parsePos(req.body.track_pos)));
-}));
-
-app.put('/api/notes/:id', wrap((req, res) => {
-  const n = db.getNote(Number(req.params.id));
-  if (!n) return res.status(404).json({ error: 'no such note' });
-  const body = (req.body.body || '').trim();
-  if (!body) return res.status(400).json({ error: 'note is empty (notes are never deleted from here)' });
-  res.json(db.updateNote(n.id, body, parsePos(req.body.track_pos)));
-}));
-
-app.get('/api/listening/summary', wrap((req, res) => {
-  res.json({
-    stats: db.listenStats(),
-    last_mpris_import: JSON.parse(db.kvGet('last_mpris_import') || 'null'),
-    last_recently_played_poll: JSON.parse(db.kvGet('last_recently_played_poll') || 'null'),
-    spotify_login_stored: !!latestRefreshToken,
-  });
-}));
-
-app.get('/api/listening/recent', wrap((req, res) => res.json({ plays: db.getRecentPlays(Math.min(Number(req.query.limit) || 200, 1000)), stats: db.listenStats() })));
-app.post('/api/import/local-history', wrap((req, res) => res.json(importLocalHistory())));
-app.post('/api/import/recently-played', wrap(async (req, res) => res.json(await pollRecentlyPlayed())));
-
-app.get('/api/playlists', wrap((req, res) => res.json(db.listPlaylists())));
-app.get('/api/playlists/:id', wrap((req, res) => {
-  const p = db.getPlaylist(Number(req.params.id));
-  if (!p) return res.status(404).json({ error: 'no such playlist' });
-  res.json(p);
-}));
-
-app.post('/api/playlists/prompt', wrap(async (req, res) => {
-  const prompt = (req.body.prompt || '').trim();
-  if (!prompt) return res.status(400).json({ error: 'type what you want to hear' });
-  res.json(await playlists.promptPlaylist(prompt, { maxSongs: Math.min(Number(req.body.max_songs) || 25, 100) }));
-}));
-
-app.get('/api/clusters', wrap((req, res) => {
-  const { summary, clusters } = playlists.previewClusters();
-  res.json({ summary, clusters: clusters.map(c => ({ ...c, songs: c.songs.map(s => ({ ...s, title: db.getSong(s.song_id).title, artist: db.getSong(s.song_id).artist })) })) });
-}));
-
-app.post('/api/playlists/auto', wrap(async (req, res) => {
-  res.json(await playlists.generateAutoPlaylists({ useLlm: req.body.use_llm !== false }));
-}));
-
-// Only ever called by his button press. Needs a fresh login with playlist-modify-private.
-app.post('/api/playlists/:id/push-spotify', wrap(async (req, res) => {
-  const p = db.getPlaylist(Number(req.params.id));
-  if (!p) return res.status(404).json({ error: 'no such playlist' });
-  if (p.spotify_playlist_id) return res.json({ already: true, spotify_playlist_id: p.spotify_playlist_id });
-  let token = req.body.access_token;
-  if (!token && latestRefreshToken) token = await refreshAccessToken(latestRefreshToken);
-  if (!token) return res.status(401).json({ error: 'log in with Spotify first' });
-  const uris = p.items.filter(s => s.source === 'spotify').map(s => `spotify:track:${s.source_id}`);
-  if (!uris.length) return res.status(400).json({ error: 'no Spotify songs in this playlist' });
-  const H = { headers: { Authorization: `Bearer ${token}` } };
-  const me = await axios.get('https://api.spotify.com/v1/me', H);
-  const created = await axios.post(`https://api.spotify.com/v1/users/${me.data.id}/playlists`,
-    { name: p.name, description: (p.description || '').slice(0, 300), public: false }, H);
-  for (let i = 0; i < uris.length; i += 100) {
-    await axios.post(`https://api.spotify.com/v1/playlists/${created.data.id}/tracks`, { uris: uris.slice(i, i + 100) }, H);
-  }
-  db.setPlaylistSpotifyId(p.id, created.data.id);
-  res.json({ spotify_playlist_id: created.data.id, url: created.data.external_urls && created.data.external_urls.spotify, pushed: uris.length,
-    skipped_non_spotify: p.items.length - uris.length });
-}));
-
-try { console.log('local listening history import:', JSON.stringify(importLocalHistory())); } catch (e) { console.error('mpris import:', e.message); }
-
-// Start the server
-// ---------- tools for the playlist agent (agent.js) ----------
-// Only from this machine and only with the one-run token agent.js hands to its own child process.
-const agent = require('./agent');
-function agentOnly(req, res, next) {
-  // Requests that came through the website's proxy carry X-Forwarded-For: never agent calls.
-  const local = !req.get('x-forwarded-for') && ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress);
-  if (!local || !agent.checkToken(req.get('x-agent-token') || '')) return res.status(403).json({ error: 'agent tools are only available to a running playlist agent' });
-  next();
-}
-app.post('/api/agent/sql', agentOnly, wrap((req, res) => res.json(db.agentQuery(req.body.sql))));
-
-// What the agent may do on Spotify. Reads: anything. Writes: only creating and filling playlists.
-// Never DELETE, never his liked songs (the point of this app is not losing them), never follows, playback or account.
-const SPOTIFY_WRITE_OK = [
-  /^\/v1\/me\/playlists$/, /^\/v1\/users\/[^/]+\/playlists$/,
-  /^\/v1\/playlists\/[A-Za-z0-9]+$/, /^\/v1\/playlists\/[A-Za-z0-9]+\/(tracks|items)$/,
-];
-app.post('/api/agent/spotify', agentOnly, wrap(async (req, res) => {
-  const method = String(req.body.method || 'GET').toUpperCase();
-  const p = String(req.body.path || '');
-  if (!p.startsWith('/v1/') || p.includes('..') || /[\s#]/.test(p)) return res.status(400).json({ error: 'path must start with /v1/' });
-  const bare = p.split('?')[0];
-  if (method !== 'GET') {
-    if (!['POST', 'PUT'].includes(method) || !SPOTIFY_WRITE_OK.some(r => r.test(bare))) {
-      return res.status(403).json({ error: `refused: ${method} ${bare}. Only creating playlists and adding songs to them is allowed; liked songs can never be changed.` });
+  function grant(req, res, result) {
+    if (result.kind === 'visitor') {
+      startSession(req, res, { role: 'visitor', via: 'spotify', prefill: result.prefill, days: 1 });
+      return res.redirect(BASE_PATH + '/#request');
     }
-    if (method === 'POST' && /\/playlists$/.test(bare) && req.body.body && req.body.body.public !== false) req.body.body.public = false; // new playlists are private
+    startSession(req, res, { spotify_id: result.spotify_id, role: result.kind, via: 'spotify' });
+    res.redirect(BASE_PATH + '/');
   }
-  if (!latestRefreshToken) return res.status(409).json({ error: 'He has not logged in with Spotify in this app yet.' });
-  const access_token = await refreshAccessToken(latestRefreshToken);
-  if (!access_token) return res.status(409).json({ error: 'Spotify login expired: he needs to press Login with Spotify again.' });
-  try {
-    const r = await axios({ method, url: 'https://api.spotify.com' + p, data: method === 'GET' ? undefined : (req.body.body || {}),
-      headers: { Authorization: `Bearer ${access_token}`, 'Content-Type': 'application/json' }, timeout: 20000 });
-    if (method !== 'GET') console.log(`agent Spotify write: ${method} ${bare} -> ${r.status}`);
-    res.status(r.status).json(r.data || {});
-  } catch (e) {
-    res.status((e.response && e.response.status) || 502).json({ error: e.message, spotify: e.response && e.response.data });
-  }
-}));
 
-app.listen(PORT, process.env.HOST || '0.0.0.0', () => {
-  console.log(`Server is running on http://localhost:${PORT}`);
-  console.log(`Scheduled job will run at midnight every day`);
-});
+  // The callback is idempotent: a reload or a duplicate request of the same /callback?code&state
+  // gets the result of the first exchange (Spotify codes work once) and never an error page when
+  // that browser's login worked.
+  const inflight = new Map();
+  app.get('/callback', wrap(async (req, res) => {
+    const home = BASE_PATH + '/';
+    const member = isMember(req.session);
+    const bounce = err => res.redirect(member ? home : home + '#' + querystring.stringify({ error: err }));
+    const state = typeof req.query.state === 'string' ? req.query.state : '';
+    const row = reg.getOauthState(state);
+    if (!row || !reg.nonceMatches(row, unsign(cookies(req).ddms_oauth))) return bounce('state_mismatch');   // not started in this browser
+    if (inflight.has(state)) await inflight.get(state);
+    const now = reg.getOauthState(state);
+    if (now.used_at) {
+      const result = JSON.parse(now.result || 'null');
+      if (Date.now() - now.used_at > REPLAY_MS) return bounce('login_expired');
+      if (result && result.ok) {
+        if (member && (result.kind === 'visitor' || req.session.spotify_id === result.spotify_id)) return res.redirect(home);
+        return grant(req, res, result);
+      }
+      return bounce((result && result.error) || 'invalid_token');
+    }
+    if (req.query.error) {
+      reg.finishOauthState(state, { ok: false, error: 'access_denied' });
+      return bounce(req.query.error === 'access_denied' ? 'access_denied' : 'spotify_error');
+    }
+    const p = exchange(req, row, String(req.query.code || '')).then(r => { reg.finishOauthState(state, r); return r; });
+    inflight.set(state, p);
+    let result;
+    try { result = await p; } finally { inflight.delete(state); }
+    if (!result.ok) return bounce(result.error);
+    grant(req, res, result);
+  }));
+
+  // ---------- access requests (public) ----------
+
+  function validRequest(body) {
+    const name = String(body.name ?? '').normalize('NFC').trim().replace(/\s+/g, ' ');
+    const email = String(body.email ?? '').trim();
+    const note = String(body.note ?? '').replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '').trim();
+    const errors = {};
+    if (!NAME_RE.test(name) || name.length < 2) errors.name = 'Use your full name as on Spotify: letters, spaces, dots, apostrophes and hyphens only, 2 to 60 characters.';
+    if (email.length > 120 || !EMAIL_RE.test(email) || email.includes('..')) errors.email = 'Use the one email address of your Spotify account, like name@example.com.';
+    if (note.length > 300) errors.note = 'The note can be at most 300 characters.';
+    return { name, email, note, errors };
+  }
+
+  app.post('/api/access-requests', wrap(async (req, res) => {
+    if (isMember(req.session)) return res.status(409).json({ error: 'You are already in.' });
+    const v = validRequest(req.body || {});
+    if (Object.keys(v.errors).length) return res.status(400).json({ error: Object.values(v.errors)[0], fields: v.errors });
+    const { request, token } = reg.createRequest({ name: v.name, email: v.email, note: v.note, ip: req.ip || 'unknown',
+      spotify_id: null }, { perIpPerHour: Number(process.env.SONGS_REQUESTS_PER_IP_HOUR || 3), maxPending: Number(process.env.SONGS_MAX_PENDING || 20) });
+    notify.requestCreated(request);
+    res.status(201).json({ token, status: request.status });
+  }));
+
+  app.get('/api/access-requests/status', (req, res) => {
+    const r = reg.requestByToken(req.get('x-request-token') || '');
+    if (!r) return res.status(404).json({ error: 'No request is known for this browser.' });
+    res.json({ status: r.status, name: r.name, created_at: r.created_at, updated_at: r.updated_at });
+  });
+
+  // ---------- owner: approval pages (Telegram link target) ----------
+
+  const reqId = v => (/^\d{1,9}$/.test(String(v)) ? Number(v) : null);
+  app.get('/owner/requests', ownerPage, (req, res) => res.type('html').send(pages.listPage(BASE_PATH, reg.listRequests(), { slots: reg.slots() })));
+  app.get('/owner/requests/:id', ownerPage, (req, res) => {
+    const r = reg.getRequest(reqId(req.params.id));
+    if (!r) return res.status(404).type('html').send(pages.listPage(BASE_PATH, reg.listRequests(), { slots: reg.slots() }));
+    res.type('html').send(pages.requestPage(BASE_PATH, r, { csrf: req.csrf, slots: reg.slots(), job: reg.lastJob(r.id), flash: req.query.done ? String(req.query.done).slice(0, 200) : '' }));
+  });
+
+  const ACTIONS = { approve: id => reg.approve(id), decline: id => reg.decline(id), retry: id => reg.retry(id) };
+  const DONE_WORDS = { approve: 'Approved. The worker adds them on Spotify next.', decline: 'Declined.', retry: 'Queued again for the worker.' };
+  app.post('/owner/requests/:id/:action', (req, res) => {
+    if (!req.session || req.session.role !== 'owner') return res.status(403).type('text').send('Owner only.');
+    const id = reqId(req.params.id), act = ACTIONS[req.params.action];
+    if (!id || !act) return res.status(404).type('text').send('No such action.');
+    let msg;
+    try { act(id); msg = DONE_WORDS[req.params.action]; } catch (e) { msg = `Not done: ${e.message}`; }
+    res.redirect(303, `${BASE_PATH}/owner/requests/${id}?done=${encodeURIComponent(msg)}`);
+  });
+
+  // ---------- owner: People (JSON for the app's People section) ----------
+
+  app.get('/api/owner/people', needOwner, wrap((req, res) => {
+    const users = reg.listUsers().map(u => {
+      let songs = null;
+      try { songs = (u.role === 'owner' ? owner : database.forUser(u.spotify_id)).songCount(); } catch { /* unreadable: shown as unknown */ }
+      return { spotify_id: u.spotify_id, role: u.role, status: u.status, display_name: u.display_name, email: u.email, request_id: u.request_id,
+        last_login_at: u.last_login_at, last_check_at: u.last_check_at, last_check_ok: u.last_check_ok, last_check_detail: u.last_check_detail, songs };
+    });
+    const requests = reg.listRequests().map(r => ({ id: r.id, name: r.name, email: r.email, note: r.note, status: r.status, detail: r.detail,
+      created_at: r.created_at, updated_at: r.updated_at, job: (j => (j ? { kind: j.kind, status: j.status } : null))(reg.lastJob(r.id)) }));
+    res.json({ slots: reg.slots(), users, requests });
+  }));
+  app.post('/api/owner/requests/:id/:action', needOwner, wrap((req, res) => {
+    const id = reqId(req.params.id), act = ACTIONS[req.params.action];
+    if (!id || !act) return res.status(404).json({ error: 'no such action' });
+    res.json(act(id));
+  }));
+  app.post('/api/owner/users/:id/remove', needOwner, wrap((req, res) => {
+    if (!SPOTIFY_ID_RE.test(req.params.id)) return res.status(404).json({ error: 'no such guest' });
+    res.json(reg.removeUser(req.params.id));
+  }));
+
+  // ---------- worker (the Chrome worker that edits Spotify's User Management) ----------
+
+  function workerOnly(req, res, next) {
+    const want = process.env.SONGS_WORKER_TOKEN;
+    const proxied = req.get('x-forwarded-for') || req.get('x-real-ip') || req.get('forwarded');
+    const local = !proxied && LOOPBACK.includes(req.socket.remoteAddress);
+    if (!want || !local || !safeEqual(req.get('x-worker-token') || '', want)) return res.status(403).json({ error: 'worker endpoints are loopback-only and need the worker token' });
+    next();
+  }
+  app.get('/api/worker/next-approval', workerOnly, wrap((req, res) => {
+    const job = reg.leaseNextJob();
+    if (!job) return res.status(204).end();
+    res.json(job);
+  }));
+  app.post('/api/worker/approval/:id', workerOnly, wrap((req, res) => {
+    const id = reqId(req.params.id);
+    if (!id) return res.status(404).json({ error: 'no such request' });
+    const b = req.body || {};
+    if (typeof b.ok !== 'boolean') return res.status(400).json({ error: 'body must be {"ok": true|false, "detail": "..."}' });
+    const { kind, request } = reg.finishJob(id, b.ok, b.detail);
+    notify.jobFinished(kind, request, b.ok);
+    res.json({ id: request.id, kind, status: request.status });
+  }));
+
+  // ---------- any logged-in person: their own library ----------
+
+  app.get('/api/liked-tracks', needUser, wrap(async (req, res) => {
+    const store = req.store;
+    if (req.query.snapshot_id) {
+      const tracks = store.getTracksForSnapshot(Number(req.query.snapshot_id));
+      return res.json({ items: tracks, total: tracks.length });
+    }
+    const token = await spotify.accessToken(store);
+    if (!token) return res.status(401).json({ error: 'No Spotify login is stored for you: log in with Spotify again.' });
+    const allTracks = await spotify.fetchAllLikedTracks(token);
+    if (store.isMoreThan24HoursSinceLastSnapshot() || !store.wasSnapshotTakenToday()) store.saveSnapshot(allTracks);
+    res.json({ items: allTracks, total: allTracks.length });
+  }));
+
+  app.get('/api/snapshots', needUser, wrap((req, res) => res.json(req.store.getAllSnapshots())));
+
+  app.get('/api/library', needUser, wrap((req, res) => {
+    const songs = req.store.getLibrary({ source: typeof req.query.source === 'string' ? req.query.source : undefined });
+    res.json({ songs, total: songs.length, listening: req.store.listenStats() });
+  }));
+
+  app.get('/api/dropped', needUser, wrap((req, res) => res.json(req.store.getDroppedSongs())));
+  // Removed section: since when the archive has been watching, what each check found, and every
+  // song that is gone from the likes with the two checks the removal fell between.
+  app.get('/api/removed', needUser, wrap((req, res) => res.json({ ...req.store.getRemovalReport(), spotify_login_stored: spotify.hasLogin(req.store) })));
+
+  app.get('/api/songs/:id', needUser, wrap((req, res) => {
+    const store = req.store;
+    const song = store.getSong(req.params.id);
+    if (!song) return res.status(404).json({ error: 'no such song' });
+    const events = store.getListenEvents().filter(e => e.song_id === song.id);
+    res.json({ song, notes: store.getNotes(song.id), playlists: store.getPlaylistsForSong(song.id), plays: events.map(e => ({ played_at: e.played_at, listened_s: e.listened_s, origin: e.origin })) });
+  }));
+
+  // mm:ss / m:ss / seconds / '' -> seconds or null
+  function parsePos(v) {
+    if (v === undefined || v === null || v === '') return null;
+    if (typeof v === 'number') return Math.max(0, Math.round(v));
+    const m = String(v).trim().match(/^(\d+):([0-5]?\d)$/);
+    if (m) return Number(m[1]) * 60 + Number(m[2]);
+    if (/^\d+$/.test(String(v).trim())) return Number(v);
+    throw Object.assign(new Error(`track position "${v}" is not mm:ss`), { status: 400 });
+  }
+  const noteBody = b => String((b && b.body) || '').trim().slice(0, 10000);
+
+  app.get('/api/songs/:id/notes', needUser, wrap((req, res) => res.json(req.store.getNotes(req.params.id))));
+
+  app.post('/api/songs/:id/notes', needUser, wrap((req, res) => {
+    if (!req.store.getSong(req.params.id)) return res.status(404).json({ error: 'no such song' });
+    const body = noteBody(req.body);
+    if (!body) return res.status(400).json({ error: 'note is empty' });
+    res.json(req.store.addNote(req.params.id, body, parsePos(req.body.track_pos)));
+  }));
+
+  app.put('/api/notes/:id', needUser, wrap((req, res) => {
+    const n = req.store.getNote(Number(req.params.id));
+    if (!n) return res.status(404).json({ error: 'no such note' });
+    const body = noteBody(req.body);
+    if (!body) return res.status(400).json({ error: 'note is empty (notes are never deleted from here)' });
+    res.json(req.store.updateNote(n.id, body, parsePos(req.body.track_pos)));
+  }));
+
+  app.get('/api/listening/summary', needUser, wrap((req, res) => {
+    const s = req.store;
+    res.json({
+      stats: s.listenStats(),
+      last_mpris_import: req.session.role === 'owner' ? JSON.parse(s.kvGet('last_mpris_import') || 'null') : null,
+      last_recently_played_poll: JSON.parse(s.kvGet('last_recently_played_poll') || 'null'),
+      spotify_login_stored: spotify.hasLogin(s),
+    });
+  }));
+
+  app.get('/api/listening/recent', needUser, wrap((req, res) => res.json({ plays: req.store.getRecentPlays(Math.min(Number(req.query.limit) || 200, 1000)), stats: req.store.listenStats() })));
+
+  app.get('/api/playlists', needUser, wrap((req, res) => res.json(req.store.listPlaylists())));
+  app.get('/api/playlists/:id', needUser, wrap((req, res) => {
+    const p = req.store.getPlaylist(Number(req.params.id));
+    if (!p) return res.status(404).json({ error: 'no such playlist' });
+    res.json(p);
+  }));
+
+  app.get('/api/clusters', needUser, wrap((req, res) => {
+    const store = req.store;
+    const { summary, clusters } = playlists.previewClusters(store);
+    res.json({ summary, clusters: clusters.map(c => ({ ...c, songs: c.songs.map(s => { const x = store.getSong(s.song_id); return { ...s, title: x.title, artist: x.artist }; }) })) });
+  }));
+
+  // Groups are worked out without an LLM. Only the owner's are named by Claude (his limits).
+  app.post('/api/playlists/auto', needUser, wrap(async (req, res) => {
+    const useLlm = req.session.role === 'owner' && req.body.use_llm !== false;
+    res.json(await playlists.generateAutoPlaylists({ useLlm }, req.store));
+  }));
+
+  // Only ever called by a button press. Uses the login stored for this person, never a token from the page.
+  app.post('/api/playlists/:id/push-spotify', needUser, wrap(async (req, res) => {
+    const store = req.store;
+    const p = store.getPlaylist(Number(req.params.id));
+    if (!p) return res.status(404).json({ error: 'no such playlist' });
+    if (p.spotify_playlist_id) return res.json({ already: true, spotify_playlist_id: p.spotify_playlist_id });
+    const token = await spotify.accessToken(store);
+    if (!token) return res.status(401).json({ error: 'log in with Spotify first' });
+    const uris = p.items.filter(s => s.source === 'spotify').map(s => `spotify:track:${s.source_id}`);
+    if (!uris.length) return res.status(400).json({ error: 'no Spotify songs in this playlist' });
+    const H = { headers: { Authorization: `Bearer ${token}` }, timeout: 20000 };
+    const me = await spotify.get('/v1/me', token);
+    if (!SPOTIFY_ID_RE.test(me.data.id || '')) return res.status(502).json({ error: 'unexpected Spotify account id' });
+    const created = await spotify.axios.post(`${spotify.API()}/v1/users/${encodeURIComponent(me.data.id)}/playlists`,
+      { name: p.name, description: (p.description || '').slice(0, 300), public: false }, H);
+    for (let i = 0; i < uris.length; i += 100) {
+      await spotify.axios.post(`${spotify.API()}/v1/playlists/${encodeURIComponent(created.data.id)}/tracks`, { uris: uris.slice(i, i + 100) }, H);
+    }
+    store.setPlaylistSpotifyId(p.id, created.data.id);
+    res.json({ spotify_playlist_id: created.data.id, url: created.data.external_urls && created.data.external_urls.spotify, pushed: uris.length,
+      skipped_non_spotify: p.items.length - uris.length });
+  }));
+
+  // ---------- owner only ----------
+
+  function importLocalHistory() {
+    if (process.env.IMPORT_MPRIS === '0') return { skipped: 'IMPORT_MPRIS=0' };
+    const out = importers.importMprisHistory();
+    owner.kvSet('last_mpris_import', JSON.stringify({ at: moment().format(), ...out }));
+    return out;
+  }
+  app.locals.importLocalHistory = importLocalHistory;
+
+  app.post('/api/import/local-history', needOwner, wrap((req, res) => res.json(importLocalHistory())));
+  app.post('/api/import/recently-played', needOwner, wrap(async (req, res) => {
+    if (!spotify.hasLogin(owner)) return res.json({ skipped: 'no refresh token: log in with Spotify once' });
+    res.json(await jobs.pollRecent(owner));
+  }));
+
+  app.post('/api/playlists/prompt', needOwner, wrap(async (req, res) => {
+    const prompt = String(req.body.prompt || '').trim();
+    if (!prompt) return res.status(400).json({ error: 'type what you want to hear' });
+    res.json(await playlists.promptPlaylist(prompt.slice(0, 4000), { maxSongs: Math.min(Number(req.body.max_songs) || 25, 100) }));
+  }));
+
+  // Spotify's recently-played, all pages: a diagnostic, his login only.
+  app.get('/api/history-test', needOwner, wrap(async (req, res) => {
+    const token = await spotify.accessToken(owner);
+    if (!token) return res.status(401).json({ error: 'no stored Spotify login' });
+    let all = [];
+    let next = '/v1/me/player/recently-played?limit=50';
+    while (next) {
+      const r = await spotify.get(next, token);
+      if (!r.data.items || !r.data.items.length) break;
+      all = [...all, ...r.data.items];
+      next = r.data.next;
+    }
+    const oldest = all.length ? all[all.length - 1].played_at : null;
+    res.json({ total_items: all.length, oldest_played_at: oldest, oldest_human: oldest ? moment(oldest).format('YYYY-MM-DD HH:mm:ss') : null, items_sample: all.slice(0, 5) });
+  }));
+
+  // ---------- tools for the playlist agent (agent.js): his archive and his Spotify only ----------
+  // Only from this machine and only with the one-run token agent.js hands to its own child process.
+  function agentOnly(req, res, next) {
+    // Requests that came through the website's proxy carry X-Forwarded-For: never agent calls.
+    const local = !req.get('x-forwarded-for') && LOOPBACK.includes(req.socket.remoteAddress);
+    if (!local || !agent.checkToken(req.get('x-agent-token') || '')) return res.status(403).json({ error: 'agent tools are only available to a running playlist agent' });
+    next();
+  }
+  app.post('/api/agent/sql', agentOnly, wrap((req, res) => res.json(owner.agentQuery(req.body.sql))));
+
+  // What the agent may do on Spotify. Reads: anything. Writes: only creating and filling playlists.
+  // Never DELETE, never his liked songs (the point of this app is not losing them), never follows, playback or account.
+  const SPOTIFY_WRITE_OK = [
+    /^\/v1\/me\/playlists$/, /^\/v1\/users\/[^/]+\/playlists$/,
+    /^\/v1\/playlists\/[A-Za-z0-9]+$/, /^\/v1\/playlists\/[A-Za-z0-9]+\/(tracks|items)$/,
+  ];
+  app.post('/api/agent/spotify', agentOnly, wrap(async (req, res) => {
+    const method = String(req.body.method || 'GET').toUpperCase();
+    const p = String(req.body.path || '');
+    if (!p.startsWith('/v1/') || p.includes('..') || /[\s#]/.test(p)) return res.status(400).json({ error: 'path must start with /v1/' });
+    const bare = p.split('?')[0];
+    if (method !== 'GET') {
+      if (!['POST', 'PUT'].includes(method) || !SPOTIFY_WRITE_OK.some(r => r.test(bare))) {
+        return res.status(403).json({ error: `refused: ${method} ${bare}. Only creating playlists and adding songs to them is allowed; liked songs can never be changed.` });
+      }
+      if (method === 'POST' && /\/playlists$/.test(bare) && req.body.body && req.body.body.public !== false) req.body.body.public = false; // new playlists are private
+    }
+    if (!spotify.hasLogin(owner)) return res.status(409).json({ error: 'He has not logged in with Spotify in this app yet.' });
+    const access_token = await spotify.accessToken(owner);
+    if (!access_token) return res.status(409).json({ error: 'Spotify login expired: he needs to press Login with Spotify again.' });
+    try {
+      const r = await spotify.axios({ method, url: spotify.API() + p, data: method === 'GET' ? undefined : (req.body.body || {}),
+        headers: { Authorization: `Bearer ${access_token}`, 'Content-Type': 'application/json' }, timeout: 20000 });
+      if (method !== 'GET') console.log(`agent Spotify write: ${method} ${bare} -> ${r.status}`);
+      res.status(r.status).json(r.data || {});
+    } catch (e) {
+      res.status((e.response && e.response.status) || 502).json({ error: e.message, spotify: e.response && e.response.data });
+    }
+  }));
+
+  app.use('/api', (req, res) => res.status(404).json({ error: 'no such endpoint' }));
+  return app;
+}
+
+function start() {
+  const PORT = process.env.PORT || 51912;
+  const app = createApp();
+  const reg = app.locals.registry;
+  // Nightly check of liked songs and the 30-minute plays poll, for every stored login, one at a time.
+  schedule.scheduleJob('0 0 * * *', () => jobs.nightly(reg).catch(e => console.error('nightly:', e.message)));
+  schedule.scheduleJob('*/30 * * * *', async () => {
+    try { app.locals.importLocalHistory(); } catch (e) { console.error('mpris import:', e.message); }   // owner only
+    await jobs.recent(reg).catch(e => console.error('recently-played:', e.message));
+  });
+  try { console.log('local listening history import:', JSON.stringify(app.locals.importLocalHistory())); } catch (e) { console.error('mpris import:', e.message); }
+  app.listen(PORT, process.env.HOST || '0.0.0.0', () => {
+    console.log(`Server is running on http://${process.env.HOST || '0.0.0.0'}:${PORT}`);
+  });
+}
+
+if (require.main === module) start();
+
+module.exports = { createApp, start };
