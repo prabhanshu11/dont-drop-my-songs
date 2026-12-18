@@ -290,6 +290,51 @@ function getDroppedSongs() {
   `).all(latest.id, latest.id);
 }
 
+// The Removed section. "When noticed" needs no extra column: snapshot_tracks already says which
+// checks contained a song. A removed song was last present in check L and first missing in the
+// check right after L, so the removal happened between those two. If the song is liked again it is
+// in the latest check and simply stops being listed.
+function getRemovalReport({ checksShown = 30 } = {}) {
+  const c = conn();
+  const first = c.prepare('SELECT id, date, total_tracks, created_at FROM snapshots ORDER BY id ASC LIMIT 1').get();
+  const latest = getLatestSnapshot();
+  const count = c.prepare('SELECT COUNT(*) AS n FROM snapshots').get().n;
+  if (!latest) return { watch: { checks: 0, since: null, last_check: null, guarding: 0 }, removed: [], checks: [] };
+  const next = c.prepare('SELECT id, created_at, total_tracks FROM snapshots WHERE id > ? ORDER BY id ASC LIMIT 1');
+  const at = c.prepare('SELECT id, created_at, total_tracks FROM snapshots WHERE id = ?');
+  const rows = c.prepare(`
+    SELECT s.*, MAX(st.snapshot_id) AS last_in_id, MIN(st.snapshot_id) AS first_in_id, COUNT(*) AS checks_present,
+      (SELECT COUNT(*) FROM listen_events e WHERE e.song_id = s.id) AS plays,
+      (SELECT MAX(played_at) FROM listen_events e WHERE e.song_id = s.id) AS last_played,
+      (SELECT COUNT(*) FROM notes n WHERE n.song_id = s.id) AS note_count
+    FROM snapshot_tracks st JOIN songs s ON s.id = st.song_id
+    WHERE st.song_id NOT IN (SELECT song_id FROM snapshot_tracks WHERE snapshot_id = ?)
+    GROUP BY s.id
+  `).all(latest.id);
+  const removed = rows.map(r => {
+    const lastIn = at.get(r.last_in_id), gone = next.get(r.last_in_id);
+    return {
+      ...r,
+      last_present_at: lastIn.created_at,          // the last check that still had it
+      noticed_at: gone.created_at,                 // the first check without it
+      noticed_check_id: gone.id,
+      notes: getNotes(r.id).map(n => ({ body: n.body, track_pos_s: n.track_pos_s, created_at: n.created_at })),
+    };
+  }).sort((a, b) => b.noticed_check_id - a.noticed_check_id || String(a.title).localeCompare(String(b.title)));
+  // Recent checks with what each one found, so a broken (short) check is visible as such.
+  const recent = c.prepare('SELECT id, date, total_tracks, created_at FROM snapshots ORDER BY id DESC LIMIT ?').all(checksShown);
+  const gained = c.prepare('SELECT COUNT(*) AS n FROM snapshot_tracks a WHERE a.snapshot_id = ? AND a.song_id NOT IN (SELECT song_id FROM snapshot_tracks WHERE snapshot_id = ?)');
+  const prev = c.prepare('SELECT id FROM snapshots WHERE id < ? ORDER BY id DESC LIMIT 1');
+  const checks = recent.map(s => {
+    const p = prev.get(s.id);
+    return { ...s, first: !p, added: p ? gained.get(s.id, p.id).n : null, missing: p ? gained.get(p.id, s.id).n : null };
+  });
+  return {
+    watch: { checks: count, since: first.created_at, last_check: latest.created_at, guarding: latest.total_tracks },
+    removed, checks,
+  };
+}
+
 // ---------- listening events ----------
 
 function addListenEvent(e) {
@@ -406,7 +451,7 @@ module.exports = {
   open, conn, initializeDatabase,
   upsertSong, songFromSpotifyTrack, getSong, getLibrary,
   saveSnapshot, getAllSnapshots, getTracksForSnapshot, getLatestSnapshot,
-  wasSnapshotTakenToday, isMoreThan24HoursSinceLastSnapshot, getDroppedSongs,
+  wasSnapshotTakenToday, isMoreThan24HoursSinceLastSnapshot, getDroppedSongs, getRemovalReport,
   addListenEvent, getListenEvents, listenStats,
   addNote, getNote, updateNote, getNotes, getAllNotesBySong,
   savePlaylist, getPlaylist, listPlaylists, setPlaylistSpotifyId,

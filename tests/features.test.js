@@ -103,3 +103,39 @@ test('snapshots: two snapshots of the same song work (old schema broke here), dr
   assert.deepStrictEqual(db.getDroppedSongs().map(s => s.id), ['spotify:S2']);
   assert.strictEqual(db.getSong('spotify:S2').title, 'Two', 'dropped song is still kept');
 });
+
+test('removed songs: noticed between two checks, kept with notes, gone from the list when liked again', () => {
+  const track = (id, name) => ({ added_at: '2024-08-27T07:44:54Z', track: { id, name, artists: [{ name: 'Fixture Artist' }], album: { name: 'Fixture', images: [] }, external_urls: { spotify: `https://open.spotify.com/track/${id}` }, duration_ms: 200000 } });
+  const [A, B, C] = [track('rmA', 'Stays'), track('rmB', 'Leaves and returns'), track('rmC', 'Leaves')];
+  const before = db.conn().prepare('SELECT COUNT(*) AS n FROM songs').get().n;
+  // The snapshot test above left two checks behind; look only at this test's songs.
+  const mine = rep => rep.removed.filter(x => x.source_id.startsWith('rm'));
+  const checksBefore = db.getRemovalReport().watch.checks;
+  const s1 = db.saveSnapshot([A, B, C]);
+  assert.strictEqual(mine(db.getRemovalReport()).length, 0, 'first check with these songs: none of them is removed');
+  db.addNote('spotify:rmC', 'heard this at the wedding', 45);
+  const s2 = db.saveSnapshot([A, C]);            // B unliked
+  let r = db.getRemovalReport();
+  assert.deepStrictEqual(mine(r).map(x => x.id), ['spotify:rmB']);
+  const s3 = db.saveSnapshot([A, B]);            // B liked again, C unliked
+  const s4 = db.saveSnapshot([A, B]);            // a later check must not move "noticed"
+  r = db.getRemovalReport();
+  assert.deepStrictEqual(mine(r).map(x => x.id), ['spotify:rmC'], 'B came back, so only C is listed');
+  const c = mine(r)[0];
+  const created = id => db.conn().prepare('SELECT created_at FROM snapshots WHERE id = ?').get(id).created_at;
+  assert.strictEqual(c.last_present_at, created(s2.snapshotId));
+  assert.strictEqual(c.noticed_at, created(s3.snapshotId), 'noticed = first check without it, not the latest check');
+  assert.strictEqual(c.noticed_check_id, s3.snapshotId);
+  assert.strictEqual(c.liked_added_at, '2024-08-27T07:44:54Z', 'the like date is kept');
+  assert.strictEqual(c.notes[0].body, 'heard this at the wedding');
+  assert.strictEqual(c.in_liked, 0);
+  assert.strictEqual(db.conn().prepare('SELECT COUNT(*) AS n FROM songs').get().n, before + 3, 'the removed song row is still in the archive');
+  assert.strictEqual(r.watch.checks, checksBefore + 4);
+  assert.ok(r.watch.since <= created(s1.snapshotId));
+  assert.strictEqual(r.watch.last_check, created(s4.snapshotId));
+  assert.strictEqual(r.watch.guarding, 2);
+  const check3 = r.checks.find(k => k.id === s3.snapshotId);
+  assert.deepStrictEqual([check3.added, check3.missing], [1, 1]);
+  assert.strictEqual(r.checks.find(k => k.id === s4.snapshotId).missing, 0);
+  assert.deepStrictEqual(db.getDroppedSongs().map(x => x.id).filter(i => i.includes(':rm')), ['spotify:rmC'], 'the old endpoint agrees');
+});

@@ -415,6 +415,9 @@ app.get('/api/library', wrap((req, res) => {
 }));
 
 app.get('/api/dropped', wrap((req, res) => res.json(db.getDroppedSongs())));
+// Removed section: since when the archive has been watching, what each check found, and every
+// song that is gone from the likes with the two checks the removal fell between.
+app.get('/api/removed', wrap((req, res) => res.json({ ...db.getRemovalReport(), spotify_login_stored: !!latestRefreshToken })));
 
 app.get('/api/songs/:id', wrap((req, res) => {
   const song = db.getSong(req.params.id);
