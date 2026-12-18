@@ -19,44 +19,54 @@
   <div class="page">
     <header class="top">
       <h1 class="wordmark">Don't Drop My Songs</h1>
-      <div class="theme-toggle" role="group" aria-label="Colour theme">
-        <button type="button" data-theme-set="auto">Auto</button>
-        <button type="button" data-theme-set="light">Light</button>
-        <button type="button" data-theme-set="dark">Dark</button>
+      <nav class="sections" aria-label="Sections">
+        <button type="button" class="archive-tab active" data-atab="library">Library <span id="lib-count" class="count">0</span></button>
+        <button type="button" class="archive-tab" data-atab="removed">Removed <span id="nav-removed" class="count">0</span></button>
+        <button type="button" class="archive-tab" data-atab="ask">Ask</button>
+        <button type="button" class="archive-tab" data-atab="auto">Automatic</button>
+        <button type="button" class="archive-tab" data-atab="saved">Playlists</button>
+      </nav>
+      <div class="top-tools">
+        <button type="button" class="archive-tab tool-btn" data-atab="spotify" id="spotify-pill">Spotify</button>
+        <button type="button" class="tool-btn" id="theme-cycle" aria-label="Colour theme">Auto</button>
       </div>
     </header>
-
-    <nav class="sections" aria-label="Sections">
-      <button type="button" class="archive-tab active" data-atab="library">Library <span id="lib-count" class="count">0</span></button>
-      <button type="button" class="archive-tab" data-atab="ask">Ask</button>
-      <button type="button" class="archive-tab" data-atab="auto">Automatic</button>
-      <button type="button" class="archive-tab" data-atab="saved">Playlists</button>
-      <button type="button" class="archive-tab" data-atab="spotify">Spotify</button>
-    </nav>
 
     <main id="archive-section">
       <!-- Library: every song the archive has kept, with or without a Spotify login. -->
       <section class="atab-content active" id="atab-library">
-        <p id="listening-banner" class="ledger-line"></p>
-        <div class="lib-tools">
-          <input type="search" id="lib-search" aria-label="Search kept songs" placeholder="Search title, artist, album" autocomplete="off">
-          <div class="chips" role="group" aria-label="Show">
-            <button type="button" class="chip" data-filter="all" aria-pressed="true">All</button>
-            <button type="button" class="chip" data-filter="notes" aria-pressed="false">With notes <span id="count-notes" class="count">0</span></button>
-            <button type="button" class="chip" data-filter="removed" aria-pressed="false">Removed from Spotify <span id="count-removed" class="count">0</span></button>
+        <div class="lib-head">
+          <div class="lib-figure">
+            <p class="figure"><span id="lib-total">0</span> <span class="figure-unit">songs kept</span></p>
+            <p id="lib-span" class="lede"></p>
           </div>
+          <div id="year-strip" class="year-strip" role="group" aria-label="Jump to a year"></div>
         </div>
+        <div class="lib-tools">
+          <div class="chips" role="group" aria-label="Show">
+            <button type="button" class="chip" data-filter="all" aria-pressed="true">By like date <span id="count-all" class="count">0</span></button>
+            <button type="button" class="chip" data-filter="played" aria-pressed="false">Played <span id="count-played" class="count">0</span></button>
+            <button type="button" class="chip" data-filter="notes" aria-pressed="false">With notes <span id="count-notes" class="count">0</span></button>
+          </div>
+          <input type="search" id="lib-search" aria-label="Search kept songs" placeholder="Search title, artist, album" autocomplete="off">
+        </div>
+        <p id="listening-banner" class="ledger-line"></p>
         <div class="lib-layout">
           <div id="lib-list" aria-live="polite"></div>
           <aside id="song-panel" class="idle" aria-label="Song"></aside>
         </div>
       </section>
 
+      <!-- Removed: songs gone from the Spotify likes that the archive still remembers. -->
+      <section class="atab-content" id="atab-removed">
+        <div id="removed-view"></div>
+      </section>
+
       <section class="atab-content" id="atab-ask">
         <div class="ask-box">
-          <label for="ask-prompt" class="field-label">What do you want to hear?</label>
-          <textarea id="ask-prompt" rows="4" placeholder="songs for a late-night drive, nothing sad"></textarea>
-          <p class="hint">Picked from your kept songs only, using your notes and when you play them.</p>
+          <label for="ask-prompt" class="field-label">What do you want to hear, or know?</label>
+          <textarea id="ask-prompt" rows="4" placeholder="songs I liked in 2020 and have not played since November"></textarea>
+          <p class="hint">An agent answers. It reads this archive, can look at your Spotify and can search the web, so it takes 15 to 60 seconds. It changes something on Spotify only when your prompt asks for that.</p>
           <div class="row">
             <div class="stepper">
               <label for="ask-max">Up to</label>
@@ -65,7 +75,7 @@
               <button type="button" class="step" data-step="5" aria-label="Five more songs">+</button>
               <span>songs</span>
             </div>
-            <button id="ask-btn" class="btn btn-primary" type="button">Make playlist</button>
+            <button id="ask-btn" class="btn btn-primary" type="button">Ask the agent</button>
           </div>
           <p id="ask-status" class="status" role="status"></p>
         </div>
@@ -73,7 +83,8 @@
       </section>
 
       <section class="atab-content" id="atab-auto">
-        <p class="hint">Groups come from <b>when</b> you listen: part of day, sittings, songs played together. They are worked out the same way every time. Claude only gives them names.</p>
+        <h2 class="view-title">Groups from when you listen</h2>
+        <p class="hint">Part of day, sittings, songs played together. They are worked out the same way every time. Claude only gives them names.</p>
         <div id="auto-summary" class="ledger-line"></div>
         <div class="row">
           <button id="auto-btn" class="btn btn-primary" type="button">Name and save as playlists</button>
@@ -83,13 +94,16 @@
       </section>
 
       <section class="atab-content" id="atab-saved">
+        <h2 class="view-title">Playlists <span id="saved-count" class="count"></span></h2>
         <div id="saved-list"></div>
       </section>
 
       <section class="atab-content" id="atab-spotify">
+        <h2 class="view-title">Spotify</h2>
+        <dl id="spotify-state" class="watch"></dl>
         <div id="login-section">
           <div class="login-container empty">
-            <h2>Not connected to Spotify</h2>
+            <h2 id="login-title">Not connected to Spotify</h2>
             <p>Connecting lets the archive take snapshots of your liked songs, so a song that later disappears from Spotify stays here. Push to Spotify needs it too.</p>
             <p>Plays from the Spotify app on this laptop are recorded without it.</p>
             <a href="/login" class="btn btn-primary login-btn">Login with Spotify</a>
@@ -152,7 +166,7 @@
     </main>
 
     <footer class="foot">
-      <p>Kept on this machine in data/songs.db. Nothing is sent to Spotify unless you press Push to Spotify.</p>
+      <p>Kept on this machine in data/songs.db. Nothing is written to Spotify unless you press Push to Spotify or ask the agent to.</p>
     </footer>
   </div>
 

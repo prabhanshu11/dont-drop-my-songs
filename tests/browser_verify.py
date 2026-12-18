@@ -2,11 +2,13 @@
 # dependencies = ["playwright", "pillow"]
 # requires-python = ">=3.11"
 # ///
-"""Headless-browser check of the three 2026-12-11 features, one feature per run.
+"""Headless-browser check of the features, one feature per run.
 
-    uv run tests/browser_verify.py notes|ask|auto  [--base http://localhost:51922] [--out DIR]
+    uv run tests/browser_verify.py notes|ask|auto|removed|library  [--base http://127.0.0.1:51923] [--out DIR]
 
 Run it against a server on a COPY of the DB (it writes a clearly marked verification note).
+"removed" needs the fixture copy from tests/fixtures/make-removed-fixture.js (simulated removals).
+"ask" starts ONE real agent run (about USD 0.05 to 0.10).
 Each screenshot carries PNG tEXt provenance: source, pipeline, created.
 """
 import argparse
@@ -21,8 +23,8 @@ from PIL.PngImagePlugin import PngInfo
 from playwright.sync_api import sync_playwright, expect
 
 ap = argparse.ArgumentParser()
-ap.add_argument("feature", choices=["notes", "ask", "auto"])
-ap.add_argument("--base", default="http://localhost:51922")
+ap.add_argument("feature", choices=["notes", "ask", "auto", "removed", "library"])
+ap.add_argument("--base", default="http://127.0.0.1:51923")
 ap.add_argument("--width", type=int, default=1400, help="viewport width; 390 checks the phone layout")
 ap.add_argument("--out", default=str(pathlib.Path.home() / "Programs/lanes/overnight-1211/songs"))
 a = ap.parse_args()
@@ -96,7 +98,16 @@ with sync_playwright() as pw:
         print("prompt draft survived reload: OK")
         assert page.locator("#ask-result .push-btn").count() == 0
         page.click("#ask-btn")
-        expect(page.locator("#ask-result .playlist")).to_be_visible(timeout=90000)
+        # The wait is honest: a running clock, and it survives a reload while the agent works.
+        expect(page.locator(".agent-wait .wait-clock")).to_be_visible(timeout=3000)
+        page.wait_for_timeout(2500)
+        assert page.inner_text(".agent-wait .wait-clock") != "0:00", "the clock must run"
+        page.reload()
+        expect(page.locator(".agent-wait .wait-clock")).to_be_visible(timeout=5000)
+        expect(page.locator("#ask-prompt")).to_have_value("upbeat songs to dance to in the kitchen, no slow ones")
+        print("waiting state survived reload: OK")
+        expect(page.locator("#ask-result .playlist")).to_be_visible(timeout=320000)
+        print("answer arrived after", page.evaluate("document.querySelector('.pl-meta:last-of-type') && document.querySelector('#ask-result').innerText.match(/Agent run[^\\n]*/)?.[0]"))
         print("status:", page.inner_text("#ask-status"))
         expect(page.locator("#ask-prompt")).to_have_value("upbeat songs to dance to in the kitchen, no slow ones")  # kept after the answer
         expect(page.locator("#ask-result .push-btn")).to_be_visible()  # offered, never pressed here
@@ -112,6 +123,57 @@ with sync_playwright() as pw:
         print("status:", page.inner_text("#auto-status"))
         print(page.inner_text("#auto-clusters")[:1200])
         shot(page, "feature2-auto-playlists", "Auto Playlists after naming")
+
+    elif a.feature == "removed":
+        import json, urllib.request
+        api = json.load(urllib.request.urlopen(a.base + "/api/removed"))
+        assert api["removed"], "run this against the fixture copy with simulated removals"
+        expect(page.locator("#nav-removed")).to_have_text(str(len(api["removed"])), timeout=10000)
+        page.click(".archive-tab[data-atab=removed]")
+        cards = page.locator(".removed-card")
+        expect(cards).to_have_count(len(api["removed"]), timeout=10000)
+        expect(page.locator("#removed-view .watch")).to_contain_text("Watching since")
+        expect(page.locator("#removed-view")).to_contain_text("out of reach")   # the honesty line about earlier removals
+        noted = next(r for r in api["removed"] if r["notes"])
+        card = page.locator(f'.removed-card[data-id="{noted["id"]}"]')
+        for word in ("Removed from Spotify likes, kept here", "Noticed", "between the check of", "Liked", "in your likes for", "Played", noted["notes"][0]["body"][:40]):
+            expect(card).to_contain_text(word)
+        href = card.locator("a", has_text="Find it again on Spotify").get_attribute("href")
+        assert href.startswith("https://open.spotify.com/search/"), href
+        assert card.locator("a", has_text="Old link").get_attribute("href") == noted["url"]
+        print("removed card shows noticed / liked / plays / notes / links: OK")
+        small = page.evaluate("[...document.querySelectorAll('#atab-removed .btn, #atab-removed summary, .sections .archive-tab, .tool-btn')].filter(e => e.offsetParent && e.getBoundingClientRect().height < 44).map(e => e.textContent.trim().slice(0, 30))")
+        assert not small, f"touch targets under 44 px: {small}"
+        card.locator(".open-record").click()
+        expect(page.locator("#song-panel .song-title")).to_have_text(noted["title"], timeout=5000)
+        expect(page.locator("#song-panel .fact-removed")).to_contain_text("Removed from your likes, kept here")
+        expect(page.locator("#song-panel .note")).to_have_count(len(noted["notes"]))
+        print("its record opens with the removal and the notes: OK")
+        shot(page, "removed-record", "Removed > Open its record (fixture copy, simulated removal)")
+
+    elif a.feature == "library":
+        import json, urllib.request
+        total = json.load(urllib.request.urlopen(a.base + "/api/library"))["total"]
+        expect(page.locator(".lib-row").first).to_be_visible(timeout=10000)
+        assert page.locator(".lib-row").count() == total, "every kept song is in the list"
+        expect(page.locator("#lib-total")).to_have_text(f"{total:,}")
+        bar = page.locator(".year-bar:not([disabled])").first
+        year = bar.get_attribute("data-year")
+        bar.click()
+        page.wait_for_timeout(400)
+        top = page.evaluate(f"document.getElementById('year-{year}').getBoundingClientRect().top")
+        assert 0 <= top < 200, f"tapping {year} should bring that year to the top, got {top}"
+        print(f"year bar {year} jumps to the year: OK")
+        page.fill("#lib-search", "zzzz-no-such-song")
+        expect(page.locator("#lib-list .empty")).to_be_visible(timeout=3000)
+        page.fill("#lib-search", "")
+        page.click(".chip[data-filter=played]")
+        expect(page.locator("#listening-banner")).to_contain_text("Listening history is thin")   # the honesty line
+        played = page.locator(".lib-row").count()
+        assert 0 < played < total
+        small = page.evaluate("[...document.querySelectorAll('.chip, .year-bar, .lib-row, #lib-search, .sections .archive-tab, .tool-btn')].filter(e => e.offsetParent && e.getBoundingClientRect().height < 44).length")
+        assert small == 0, f"{small} touch targets under 44 px"
+        print(f"library: {total} songs listed, {played} played, thin-history line shown, targets >= 44 px: OK")
 
     b.close()
     if errors:

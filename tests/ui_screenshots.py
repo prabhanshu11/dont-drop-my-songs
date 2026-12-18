@@ -4,13 +4,14 @@
 # ///
 """Headless screenshots of the interface: phone (390) and laptop (1400), light and dark.
 
-    uv run tests/ui_screenshots.py [--base http://localhost:51922] [--out DIR] [--song Rasputin]
+    uv run tests/ui_screenshots.py [--base http://127.0.0.1:51923] [--empty-base http://127.0.0.1:51912] [--out DIR]
 
-Read-only against the server: it writes no note and no playlist. The "ask" view replays a
-playlist that is already saved (the POST is answered in the browser from GET /api/playlists/:id),
-so no Claude call is made. The state shots (waiting, removed song, empty library, before login)
-answer some /api routes in the browser with marked stand-in data; their metadata says so.
-Every PNG carries tEXt provenance: source, pipeline, created.
+--base is a server on a FIXTURE COPY of the archive (tests/fixtures/make-removed-fixture.js), so the
+Removed section has simulated removals and one song has fixture notes. --empty-base, if given, is
+only read (GET) for the Removed section as it really is today. Nothing here writes a note or a
+playlist and no agent is called: the Ask shots replay a saved playlist (the POST is answered in the
+browser from GET /api/playlists/:id, after a delay for the waiting shot). Each PNG says so in its
+tEXt metadata: source, pipeline, created.
 """
 import argparse
 import datetime as dt
@@ -25,9 +26,9 @@ from PIL.PngImagePlugin import PngInfo
 from playwright.sync_api import sync_playwright, expect
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--base", default="http://localhost:51922")
-ap.add_argument("--out", default=str(pathlib.Path.home() / "Programs/lanes/overnight-1211/songs-ui"))
-ap.add_argument("--song", default="Rasputin")
+ap.add_argument("--base", default="http://127.0.0.1:51923")
+ap.add_argument("--empty-base", default="")
+ap.add_argument("--out", default=str(pathlib.Path.home() / "Programs/lanes/overnight-1211/songs-ui-1218"))
 a = ap.parse_args()
 out = pathlib.Path(a.out)
 out.mkdir(parents=True, exist_ok=True)
@@ -39,13 +40,17 @@ def get(path):
 
 
 saved = [get(f"/api/playlists/{p['id']}") for p in get("/api/playlists")]
-prompt_pl = next((p for p in saved if p.get("kind") == "prompt"), None)
-library = get("/api/library")
+prompts = [p for p in saved if p.get("kind") == "prompt"]
+# Prefer an answer that has suggestions from outside the library: that block must be seen.
+prompt_pl = next((p for p in prompts if (p.get("criteria") or {}).get("outside_library")), prompts[0] if prompts else None)
+removed = get("/api/removed")["removed"]
+with_notes = next((r for r in removed if r["notes"]), None) or next((s for s in get("/api/library")["songs"] if s["note_count"]), None)
+assert removed, "--base must be the fixture copy with simulated removals"
 
 
 def stamp(path, what):
     meta = PngInfo()
-    meta.add_text("source", f"{a.base}/ ({what})")
+    meta.add_text("source", what)
     meta.add_text("pipeline", "dont-drop-my-songs/tests/ui_screenshots.py")
     meta.add_text("created", dt.datetime.now().astimezone().isoformat(timespec="seconds"))
     Image.open(path).save(path, pnginfo=meta)
@@ -69,103 +74,112 @@ with sync_playwright() as pw:
     b = pw.chromium.launch(executable_path=exe) if exe else pw.chromium.launch()
     errors = []
 
-    def new_page(width, theme, tab="library", open_song=False):
-        height = 844 if width < 700 else 900
-        ctx = b.new_context(viewport={"width": width, "height": height}, color_scheme=theme, has_touch=width < 700)
-        song_id = next((s["id"] for s in library["songs"] if a.song in s["title"]), None)
+    def new_page(width, theme, tab="library", open_song=None):
+        ctx = b.new_context(viewport={"width": width, "height": 844 if width < 700 else 900}, color_scheme=theme, has_touch=True)
         ctx.add_init_script(
-            f"localStorage.setItem('ddms-theme', '{theme}'); localStorage.setItem('ddms-tab', '{tab}');"
-            + (f"localStorage.setItem('ddms-open-song', {json.dumps(song_id)});" if open_song and song_id else "localStorage.removeItem('ddms-open-song');")
+            f"localStorage.setItem('ddms-theme', '{theme}'); localStorage.setItem('ddms-tab', '{tab}'); localStorage.removeItem('ddms-ask-pending');"
+            + (f"localStorage.setItem('ddms-open-song', {json.dumps(open_song)});" if open_song else "localStorage.removeItem('ddms-open-song');")
         )
         page = ctx.new_page()
         page.on("pageerror", lambda e: errors.append(str(e)))
         return ctx, page
 
+    def settle(page):
+        page.wait_for_timeout(250)           # lazy cover images start after layout
+        page.wait_for_load_state("networkidle")
+        page.wait_for_timeout(350)
+
+    def whole(page, path):
+        """The whole view in one image. The viewport is grown instead of full_page, which draws the sticky header twice."""
+        w = page.viewport_size["width"]
+        page.evaluate("window.scrollTo(0, 0)")
+        page.set_viewport_size({"width": w, "height": min(7000, page.evaluate("document.documentElement.scrollHeight"))})
+        page.wait_for_timeout(200)
+        page.screenshot(path=str(path))
+
     for width, size in ((390, "phone"), (1400, "laptop")):
         for theme in ("light", "dark"):
-            tagname = f"{size}-{theme}"
+            tag = f"{size}-{theme}"
+            src = f"{a.base}/ fixture copy of the archive, {width}px, {theme}"
 
             ctx, page = new_page(width, theme)
             page.goto(a.base + "/")
             expect(page.locator(".lib-row").first).to_be_visible(timeout=10000)
-            p = out / f"library-{tagname}.png"
-            page.screenshot(path=str(p)); stamp(p, f"Library, {width}px, {theme}")
+            assert page.locator(".lib-row").count() > 1000, "the library shot must be the real-sized library"
+            settle(page)
+            p = out / f"library-{tag}.png"
+            page.screenshot(path=str(p)); stamp(p, f"Library ({page.locator('.lib-row').count()} songs), {src}")
+            page.locator(".year-bar:not([disabled])").nth(2).tap()   # jump to a year by finger
+            settle(page)
+            p = out / f"library-year-jump-{tag}.png"
+            page.screenshot(path=str(p)); stamp(p, f"Library after tapping a year bar, {src}")
             ctx.close()
 
-            ctx, page = new_page(width, theme, open_song=True)
-            page.goto(a.base + "/")
-            expect(page.locator("#note-form")).to_be_visible(timeout=10000)
-            p = out / f"song-notes-{tagname}.png"
-            page.screenshot(path=str(p)); stamp(p, f"Library > {a.song} > notes, {width}px, {theme}")
-            ctx.close()
+            if with_notes:
+                ctx, page = new_page(width, theme, open_song=with_notes["id"])
+                page.goto(a.base + "/")
+                expect(page.locator("#note-form")).to_be_visible(timeout=10000)
+                expect(page.locator(".note").first).to_be_visible()
+                settle(page)
+                p = out / f"song-notes-{tag}.png"
+                page.screenshot(path=str(p)); stamp(p, f"Song with FIXTURE notes ({with_notes['title']}, a simulated removal), {src}")
+                ctx.close()
 
             if prompt_pl:
                 ctx, page = new_page(width, theme, tab="ask")
-                page.route("**/api/playlists/prompt", fulfil(prompt_pl))
+                page.route("**/api/playlists/prompt", fulfil(prompt_pl, delay_ms=3500))
                 page.goto(a.base + "/")
                 page.fill("#ask-prompt", prompt_pl["prompt"])
                 page.click("#ask-btn")
-                expect(page.locator("#ask-result .playlist .pl-items")).to_be_visible(timeout=10000)
-                p = out / f"ask-result-{tagname}.png"
-                page.screenshot(path=str(p), full_page=True); stamp(p, f"Ask, replay of saved playlist {prompt_pl['id']}, {width}px, {theme}")
+                expect(page.locator(".agent-wait .wait-clock")).to_be_visible()
+                page.wait_for_timeout(2200)
+                p = out / f"ask-waiting-{tag}.png"
+                page.screenshot(path=str(p)); stamp(p, f"Ask while waiting (no agent called: a saved answer is replayed after a delay in the browser), {src}")
+                expect(page.locator("#ask-result .playlist")).to_be_visible(timeout=10000)
+                if (prompt_pl.get("criteria") or {}).get("outside_library"):
+                    expect(page.locator("#ask-result .outside li").first).to_be_visible()
+                settle(page)
+                p = out / f"ask-result-{tag}.png"
+                whole(page, p); stamp(p, f"Ask, replay of saved playlist {prompt_pl['id']} with outside-library suggestions, {src}")
                 ctx.close()
 
             ctx, page = new_page(width, theme, tab="auto")
             page.goto(a.base + "/")
             expect(page.locator("#auto-clusters .playlist").first).to_be_visible(timeout=10000)
-            p = out / f"automatic-{tagname}.png"
-            page.screenshot(path=str(p)); stamp(p, f"Automatic, groups before naming, {width}px, {theme}")
+            page.locator("#auto-clusters .playlist summary").first.tap()
+            settle(page)
+            p = out / f"automatic-{tag}.png"
+            page.screenshot(path=str(p)); stamp(p, f"Automatic, groups before naming, first one opened, {src}")
             ctx.close()
 
             ctx, page = new_page(width, theme, tab="saved")
             page.goto(a.base + "/")
-            if True:
-                page.wait_for_timeout(600)
-                first = page.locator("#saved-list details summary").first
-                if first.count():
-                    first.click()
-                p = out / f"playlists-{tagname}.png"
-                page.screenshot(path=str(p)); stamp(p, f"Playlists, first one opened, {width}px, {theme}")
+            expect(page.locator("#saved-list details summary").first).to_be_visible(timeout=10000)
+            page.locator("#saved-list details summary").first.tap()
+            settle(page)
+            p = out / f"playlists-{tag}.png"
+            page.screenshot(path=str(p)); stamp(p, f"Playlists, first one opened, {src}")
             ctx.close()
 
-    # ---- states (phone, light; one laptop dark) with marked stand-in answers ----
-    ctx, page = new_page(390, "light", tab="ask")
-    page.route("**/api/playlists/prompt", fulfil(prompt_pl or {}, delay_ms=4000))
-    page.goto(a.base + "/")
-    page.fill("#ask-prompt", "songs for a late-night drive, nothing sad")
-    page.click("#ask-btn")
-    page.wait_for_timeout(1500)
-    p = out / "state-ask-waiting-phone-light.png"
-    page.screenshot(path=str(p)); stamp(p, "Ask while Claude is picking (answer delayed in the browser)")
-    expect(page.locator("#ask-result .pl-items")).to_be_visible(timeout=10000)  # let the delayed answer land
-    ctx.close()
+            ctx, page = new_page(width, theme, tab="removed")
+            page.goto(a.base + "/")
+            expect(page.locator(".removed-card")).to_have_count(len(removed), timeout=10000)
+            expect(page.locator(".removed-card").first).to_contain_text("Noticed")
+            expect(page.locator(".removed-card").first.locator("a", has_text="Find it again on Spotify")).to_be_visible()
+            page.locator(".checks summary").tap()
+            settle(page)
+            p = out / f"removed-simulated-{tag}.png"
+            whole(page, p); stamp(p, f"Removed with {len(removed)} SIMULATED removals (fixture copy, not real removals), {src}")
+            ctx.close()
 
-    for width, theme, size in ((390, "light", "phone"), (1400, "dark", "laptop")):
-        ctx, page = new_page(width, theme, tab="spotify")
-        page.goto(a.base + "/")
-        expect(page.locator(".login-btn")).to_be_visible(timeout=10000)
-        page.wait_for_timeout(400)
-        p = out / f"state-before-login-{size}-{theme}.png"
-        page.screenshot(path=str(p)); stamp(p, "Spotify section before login")
-        ctx.close()
-
-    ctx, page = new_page(390, "light")
-    page.route("**/api/library", fulfil({"songs": [], "total": 0, "listening": {"events": 0, "songs": 0, "days": 0}}))
-    page.goto(a.base + "/")
-    expect(page.locator("#lib-list .empty")).to_be_visible(timeout=10000)
-    p = out / "state-empty-library-phone-light.png"
-    page.screenshot(path=str(p)); stamp(p, "Library with a stand-in EMPTY answer for /api/library")
-    ctx.close()
-
-    for width, theme, size in ((390, "dark", "phone"), (1400, "light", "laptop")):
-        ctx, page = new_page(width, theme)
-        page.route("**/api/dropped", fulfil(library["songs"][1:3]))
-        page.route("**/api/snapshots", fulfil([{"id": 1, "date": "2026-12-01", "total_tracks": 40, "created_at": "2026-12-01T10:00:00+05:30"}]))
-        page.goto(a.base + "/")
-        expect(page.locator(".tag-kept").first).to_be_visible(timeout=10000)
-        p = out / f"state-removed-kept-{size}-{theme}.png"
-        page.screenshot(path=str(p)); stamp(p, "Library with a STAND-IN /api/dropped answer (2 songs marked removed; not real removals)")
-        ctx.close()
+            if a.empty_base:
+                ctx, page = new_page(width, theme, tab="removed")
+                page.goto(a.empty_base + "/")
+                expect(page.locator("#removed-view .watch")).to_be_visible(timeout=10000)
+                settle(page)
+                p = out / f"removed-empty-{tag}.png"
+                whole(page, p); stamp(p, f"{a.empty_base}/ Removed as it really is today (read only), {width}px, {theme}")
+                ctx.close()
 
     b.close()
     if errors:
