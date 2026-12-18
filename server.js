@@ -154,6 +154,7 @@ app.get('/callback', async (req, res) => {
 // Helper function to fetch all liked tracks with pagination
 async function fetchAllLikedTracks(access_token) {
   let allTracks = [];
+  let expectedTotal = null;
   let nextUrl = 'https://api.spotify.com/v1/me/tracks?limit=50';
 
   while (nextUrl) {
@@ -166,6 +167,7 @@ async function fetchAllLikedTracks(access_token) {
 
       allTracks = [...allTracks, ...response.data.items];
       console.log(`Fetched ${response.data.items.length} tracks, total so far: ${allTracks.length}`);
+      if (typeof response.data.total === 'number') expectedTotal = response.data.total;
 
       // Check if there are more tracks to fetch
       nextUrl = response.data.next;
@@ -173,6 +175,12 @@ async function fetchAllLikedTracks(access_token) {
       console.error('Error fetching tracks:', error.message);
       throw error;
     }
+  }
+
+  // A short list must never be saved as a check: every missing song would be
+  // reported as removed. Spotify states the total on each page; refuse a mismatch.
+  if (expectedTotal !== null && allTracks.length !== expectedTotal) {
+    throw new Error(`Incomplete liked-songs fetch: got ${allTracks.length} of ${expectedTotal}; check not saved`);
   }
 
   return allTracks;
