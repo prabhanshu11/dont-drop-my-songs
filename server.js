@@ -11,9 +11,24 @@ const importers = require('./importers');
 const playlists = require('./playlists');
 
 const app = express();
+// Spotify only accepts a 127.0.0.1 callback, and the browser keeps drafts per address:
+// send anyone who opens the localhost address to the 127.0.0.1 one so there is a single address.
+app.use((req, res, next) => {
+  if (req.hostname === 'localhost') return res.redirect(307, 'http://127.0.0.1:' + (process.env.PORT || 51912) + req.originalUrl);
+  next();
+});
+
 const PORT = process.env.PORT || 51912;
 const CLIENT_ID = process.env.CLIENT_ID;
 const CLIENT_SECRET = process.env.CLIENT_SECRET;
+// Login without a client secret (Authorization Code with PKCE): used whenever .env has no real secret.
+// The Client ID is public; the per-login verifier below takes the secret's place.
+const crypto = require('crypto');
+const HAS_SECRET = !!CLIENT_SECRET && !/^your_/.test(CLIENT_SECRET);
+const pkceVerifiers = new Map(); // state -> { verifier, at }
+const tokenAuth = (extra) => HAS_SECRET
+  ? { data: extra, headers: { 'Authorization': 'Basic ' + Buffer.from(CLIENT_ID + ':' + CLIENT_SECRET).toString('base64'), 'Content-Type': 'application/x-www-form-urlencoded' } }
+  : { data: { ...extra, client_id: CLIENT_ID }, headers: { 'Content-Type': 'application/x-www-form-urlencoded' } };
 const REDIRECT_URI = process.env.REDIRECT_URI;
 
 // Middleware
@@ -51,15 +66,22 @@ app.get('/login', (req, res) => {
   console.log('Client ID:', CLIENT_ID);
   console.log('Redirect URI:', REDIRECT_URI);
 
-  res.redirect('https://accounts.spotify.com/authorize?' +
-    querystring.stringify({
-      response_type: 'code',
-      client_id: CLIENT_ID,
-      scope: scope,
-      redirect_uri: REDIRECT_URI,
-      state: state,
-      show_dialog: true
-    }));
+  const params = {
+    response_type: 'code',
+    client_id: CLIENT_ID,
+    scope: scope,
+    redirect_uri: REDIRECT_URI,
+    state: state,
+    show_dialog: true
+  };
+  if (!HAS_SECRET) {
+    const verifier = crypto.randomBytes(48).toString('base64url');
+    for (const [k, v] of pkceVerifiers) if (Date.now() - v.at > 15 * 60 * 1000) pkceVerifiers.delete(k);
+    pkceVerifiers.set(state, { verifier, at: Date.now() });
+    params.code_challenge_method = 'S256';
+    params.code_challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+  }
+  res.redirect('https://accounts.spotify.com/authorize?' + querystring.stringify(params));
 });
 
 // Callback route after Spotify authorization
@@ -92,18 +114,19 @@ app.get('/callback', async (req, res) => {
     console.log('Redirect URI being used:', REDIRECT_URI);
 
     // Exchange authorization code for access token
+    const exchange = { code: code, redirect_uri: REDIRECT_URI, grant_type: 'authorization_code' };
+    if (!HAS_SECRET) {
+      const kept = pkceVerifiers.get(state);
+      pkceVerifiers.delete(state);
+      if (!kept) throw new Error('This login was started before the server restarted. Press Login with Spotify again.');
+      exchange.code_verifier = kept.verifier;
+    }
+    const auth = tokenAuth(exchange);
     const tokenResponse = await axios({
       method: 'post',
       url: 'https://accounts.spotify.com/api/token',
-      data: querystring.stringify({
-        code: code,
-        redirect_uri: REDIRECT_URI,
-        grant_type: 'authorization_code'
-      }),
-      headers: {
-        'Authorization': 'Basic ' + Buffer.from(CLIENT_ID + ':' + CLIENT_SECRET).toString('base64'),
-        'Content-Type': 'application/x-www-form-urlencoded'
-      }
+      data: querystring.stringify(auth.data),
+      headers: auth.headers
     });
 
     console.log('Successfully obtained token from Spotify');
@@ -280,19 +303,21 @@ db.initializeDatabase();
 // Function to refresh token using refresh token
 async function refreshAccessToken(refresh_token) {
   try {
+    const auth = tokenAuth({ grant_type: 'refresh_token', refresh_token: refresh_token });
     const response = await axios({
       method: 'post',
       url: 'https://accounts.spotify.com/api/token',
-      data: querystring.stringify({
-        grant_type: 'refresh_token',
-        refresh_token: refresh_token
-      }),
-      headers: {
-        'Authorization': 'Basic ' + Buffer.from(CLIENT_ID + ':' + CLIENT_SECRET).toString('base64'),
-        'Content-Type': 'application/x-www-form-urlencoded'
-      }
+      data: querystring.stringify(auth.data),
+      headers: auth.headers
     });
 
+    // Without a client secret Spotify hands out a new refresh token on each use; keep the newest one.
+    if (response.data.refresh_token && response.data.refresh_token !== refresh_token) {
+      if (refresh_token === latestRefreshToken) {
+        latestRefreshToken = response.data.refresh_token;
+        db.kvSet('spotify_refresh_token', latestRefreshToken);
+      }
+    }
     return response.data.access_token;
   } catch (error) {
     console.error('Error refreshing token:', error.message);
