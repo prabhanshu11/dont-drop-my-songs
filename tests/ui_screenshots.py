@@ -154,7 +154,9 @@ with sync_playwright() as pw:
             snap(page, "b2-library-year-jump", "Library after tapping a year bar")
             page.evaluate("window.scrollTo(0, 0)")
             page.fill("#lib-search", "rasputin")                                     # path d: find one song, open it
+            expect(page.locator("#lib-list .lib-row")).to_have_count(1, timeout=5000)   # the search has narrowed the list
             page.locator("#lib-list .lib-row").first.tap()
+            expect(page.locator("#song-panel .song-title")).to_have_text("Rasputin", timeout=5000)
             expect(page.locator("#note-form")).to_be_visible(timeout=5000)
             snap(page, "d1-search-song-note-form", "Library search > song record with the note form")
             ctx.close()
