@@ -16,13 +16,14 @@ const db = require('./database');
 
 const DEFAULT_MPRIS_FILE = path.join(os.homedir(), '.local/state/mpv-history/history.jsonl');
 
-function importRecentlyPlayed(items) {
+// store = whose library the plays go into (database.forUser(...) or the owner's, the default).
+function importRecentlyPlayed(items, store = db) {
   let added = 0;
   for (const it of items || []) {
     if (!it.track || !it.track.id) continue;
     const song = db.songFromSpotifyTrack(it.track);
-    db.upsertSong(song);
-    if (db.addListenEvent({
+    store.upsertSong(song);
+    if (store.addListenEvent({
       song_id: song.id,
       played_at: it.played_at,            // Spotify's played_at (ISO, UTC 'Z')
       listened_s: null,

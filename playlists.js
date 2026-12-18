@@ -127,22 +127,24 @@ function fallbackName(c) {
 }
 
 // Compute clusters (deterministic) and preview them; nothing is saved here.
-function previewClusters() {
-  const events = db.getListenEvents();
+// store = whose library (default: the owner's). The LLM-backed features (prompt playlist, the
+// agent) stay on the owner's store only; the server refuses them for anyone else.
+function previewClusters(store = db) {
+  const events = store.getListenEvents();
   return clustering.cluster(events);
 }
 
 // Name clusters with the LLM (one call for all), then save each as an auto playlist.
-async function generateAutoPlaylists({ useLlm = true } = {}) {
-  const { summary, clusters } = previewClusters();
+async function generateAutoPlaylists({ useLlm = true } = {}, store = db) {
+  const { summary, clusters } = previewClusters(store);
   if (!clusters.length) return { summary, playlists: [], named_by: null };
-  const notes = db.getAllNotesBySong();
+  const notes = store.getAllNotesBySong();
   let names = {};
   let namedBy = 'deterministic';
   if (useLlm) {
     const desc = clusters.map(c => {
       const songs = c.songs.slice(0, 20).map(s => {
-        const song = db.getSong(s.song_id);
+        const song = store.getSong(s.song_id);
         const n = notes[s.song_id] ? ` [his notes: ${noteText(notes[s.song_id])}]` : '';
         return `  - ${song.title} — ${song.artist || '?'}${n}`;
       }).join('\n');
@@ -158,7 +160,7 @@ async function generateAutoPlaylists({ useLlm = true } = {}) {
       namedBy = `deterministic (LLM failed: ${e.message.slice(0, 120)})`;
     }
   }
-  const playlists = clusters.map(c => db.savePlaylist({
+  const playlists = clusters.map(c => store.savePlaylist({
     kind: 'auto', name: (names[c.key] && names[c.key].name) || fallbackName(c),
     description: (names[c.key] && names[c.key].description) || null,
     cluster_key: c.key, criteria: Object.assign({ type: c.type, history: summary }, c.criteria), model: namedBy,
