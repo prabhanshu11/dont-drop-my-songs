@@ -5,14 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
   <title>Don't Drop My Songs</title>
-  <script>
-    // Theme before first paint: auto (system) unless he picked light or dark.
-    (function () {
-      var t = null;
-      try { t = localStorage.getItem('ddms-theme'); } catch (e) {}
-      if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t;
-    })();
-  </script>
+  <script src="theme.js"></script>
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
@@ -25,12 +18,17 @@
         <button type="button" class="archive-tab" data-atab="removed">Removed <span id="nav-removed" class="count">0</span></button>
         <button type="button" class="archive-tab" data-atab="ask">Ask</button>
         <button type="button" class="archive-tab" data-atab="listening">Listening</button>
+        <button type="button" class="archive-tab hidden" data-atab="people" id="people-tab">People</button>
       </nav>
       <div class="top-tools">
         <button type="button" class="archive-tab tool-btn" data-atab="spotify" id="spotify-pill">Spotify</button>
         <button type="button" class="tool-btn" id="theme-cycle" aria-label="Colour theme">Auto</button>
+        <button type="button" class="tool-btn hidden" id="logout-btn">Log out</button>
       </div>
     </header>
+
+    <!-- Shown when nobody is logged in: what this is, Spotify login, and the access request. -->
+    <section id="gate" class="gate-section" aria-live="polite"></section>
 
     <main id="archive-section">
       <!-- Today: what changed, without a tap. Removed songs, new likes, late plays, the last answer. -->
@@ -63,7 +61,8 @@
       </section>
 
       <section class="atab-content" id="atab-ask">
-        <div class="ask-box">
+        <p id="ask-off" class="notice hidden">Ask is switched off for guests for now.</p>
+        <div class="ask-box" id="ask-box">
           <label for="ask-prompt" class="field-label">What do you want to hear, or know?</label>
           <textarea id="ask-prompt" rows="4" placeholder="songs I liked in 2020 and have not played since November"></textarea>
           <p class="hint">An agent answers. It reads this archive, can look at your Spotify and can search the web, so it takes 15 to 60 seconds. It changes something on Spotify only when your prompt asks for that.</p>
@@ -99,6 +98,12 @@
         <div id="auto-clusters" class="card-grid"></div>
         <h2 class="sec-title" id="saved-title">Saved groups <span id="auto-saved-count" class="count"></span></h2>
         <div id="saved-list" class="fold-list"></div>
+      </section>
+
+      <!-- People (owner only): access requests, who has an archive, places left on Spotify's list. -->
+      <section class="atab-content" id="atab-people">
+        <h2 class="view-title">People</h2>
+        <div id="people-view"></div>
       </section>
 
       <section class="atab-content" id="atab-spotify">
@@ -169,7 +174,7 @@
     </main>
 
     <footer class="foot">
-      <p>Kept on this machine in data/songs.db. Nothing is written to Spotify unless you press Push to Spotify or ask the agent to.</p>
+      <p id="foot-text">Nothing is written to Spotify unless you press Push to Spotify.</p>
     </footer>
   </div>
 
@@ -191,6 +196,7 @@
     </div>
   </div>
 
+  <script src="session.js"></script>
   <script src="app.js"></script>
   <script src="archive.js"></script>
 </body>

@@ -337,6 +337,54 @@ img.track-image[src^="data:"], img.user-image[src^="data:"], #player-img[src^="d
 
 .foot { padding: 20px 0 32px; border-top: 1px solid var(--line); color: var(--muted); font-size: 13.5px; }
 
+/* ---------- people: the public gate, the request form, People, the owner pages (2026-12-18) ---------- */
+#gate { display: none; }
+body.is-gate #gate { display: block; }
+body.is-gate .sections, body.is-gate #archive-section, body.is-gate #spotify-pill { display: none; }
+body.is-gate .top { grid-template-columns: 1fr auto; grid-template-areas: "mark tools"; }
+.gate { max-width: 720px; padding: 28px 0 56px; }
+.gate .view-title { max-width: 22ch; line-height: 1.12; }
+.gate-actions .btn { min-height: 50px; }
+.req-form { margin-top: 8px; }
+.req-form .field-label { margin-top: 16px; }
+.req-form .field-label .hint { font-weight: 500; }
+.req-form input, .req-form textarea { max-width: 560px; }
+.field-err { min-height: 0; margin-top: 4px; }
+.request-state { margin: 26px 0 8px; padding: 18px 20px 20px; border-left: 6px solid var(--accent); border-radius: 0 var(--r) var(--r) 0; background: var(--surface); }
+.request-state .figure.small { margin-top: 10px; font-size: clamp(26px, 4.2vw, 40px); line-height: 1.1; letter-spacing: -0.03em; }
+.request-state.state-active { border-left-color: var(--ink); }
+.request-state.state-declined, .request-state.state-removed, .request-state.state-removing { border-left-style: double; }
+.breakable { overflow-wrap: anywhere; }
+.person { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px 20px; align-items: start; padding: 16px 0; border-bottom: 1px solid var(--line); }
+.person-name { font-size: 19px; font-weight: 750; letter-spacing: -0.01em; }
+.person-mail { color: var(--muted); }
+.person-note { margin: 8px 0; padding-left: 12px; border-left: 3px solid var(--line-strong); max-width: 70ch; white-space: pre-wrap; overflow-wrap: anywhere; }
+.person .hint { margin-top: 4px; }
+.person-acts { margin-top: 0; justify-content: flex-end; }
+.owner-page .top { grid-template-columns: 1fr auto; grid-template-areas: "mark tools"; padding: 10px 0; }
+.owner-page .wordmark a { text-decoration: none; }
+.owner-nav { grid-area: tools; display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
+.owner-page main { max-width: 900px; }
+.owner-actions form { margin: 0; }
+.note-text { max-width: 70ch; white-space: pre-wrap; overflow-wrap: anywhere; }
+.request-list { margin-top: 18px; border-top: 3px solid var(--ink); }
+.request-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr) auto auto; gap: 6px 16px; align-items: center; min-height: 56px; padding: 8px 0; border-bottom: 1px solid var(--line); text-decoration: none; }
+.rq-name { font-weight: 700; }
+@media (max-width: 699px) {
+  .sections { grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); }
+  /* Spotify, theme and Log out do not fit beside the name at 390 px: their own row under it. */
+  body:not(.is-gate) .top { grid-template-columns: minmax(0, 1fr); grid-template-areas: "mark" "tools"; gap: 6px; }
+  body:not(.is-gate) .top-tools .tool-btn { flex: 1 1 auto; }
+  .person { grid-template-columns: minmax(0, 1fr); }
+  .person-acts { justify-content: flex-start; }
+  .person-acts .btn { flex: 1 1 auto; }
+  .request-row { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  .gate { padding-top: 18px; }
+  .gate-actions .btn, .req-form .btn-primary { flex: 1 1 100%; }
+  .owner-page .top { grid-template-areas: "mark" "tools"; grid-template-columns: 1fr; gap: 8px; }
+  .owner-nav { justify-content: flex-start; }
+}
+
 /* ---------- narrow: a tiled window or the phone ---------- */
 @media (max-width: 1099px) {
   .tracks-list-header { display: none; }

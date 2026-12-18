@@ -50,16 +50,12 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   };
 
-  // Get tokens from URL hash
+  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+  // Since 2026-12-18 the server keeps the Spotify login (stored in the callback); no token ever
+  // reaches this page. An error from a login still comes back in the hash.
   const params = getHashParams();
-  const accessToken = params.access_token;
-  const refreshToken = params.refresh_token;
   const error = params.error;
-  
-  console.log('URL hash params:', params);
-  console.log('Access token:', accessToken ? 'Present (not shown for security)' : 'Missing');
-  console.log('Refresh token:', refreshToken ? 'Present (not shown for security)' : 'Missing');
-  console.log('Error:', error || 'None');
 
   // Handle errors
   if (error) {
@@ -84,74 +80,20 @@ document.addEventListener('DOMContentLoaded', () => {
     loginSection.prepend(errorDiv);
   }
 
-  // If we have an access token, fetch user data and liked tracks
-  if (accessToken) {
-    // Show tracks section and hide login section
+  // With a Spotify login stored for this person, the Spotify section shows the live liked list
+  // (fetched by the server with that login) and the saved checks. Loaded only when opened.
+  let loaded = false;
+  window.ddmsReady.then(me => {
+    if (!me.user || !me.user.spotify_connected) return;
     loginSection.classList.add('hidden');
     tracksSection.classList.remove('hidden');
     userProfile.classList.remove('hidden');
-    
-    // Store refresh token for scheduled updates
-    if (refreshToken) {
-      storeRefreshToken(refreshToken);
-    }
-    
-    // Fetch user profile
-    fetchUserProfile(accessToken);
-    
-    // Fetch snapshots
-    fetchSnapshots();
-    
-    // Fetch liked tracks
-    fetchLikedTracks(accessToken);
-  }
-  
-  // Store refresh token for scheduled updates
-  async function storeRefreshToken(token) {
-    try {
-      await fetch('api/store-refresh-token', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({ refresh_token: token })
-      });
-      console.log('Refresh token stored for scheduled updates');
-    } catch (error) {
-      console.error('Error storing refresh token:', error);
-    }
-  }
-
-  // Fetch user profile from Spotify API
-  async function fetchUserProfile(token) {
-    try {
-      const response = await fetch('https://api.spotify.com/v1/me', {
-        headers: {
-          'Authorization': `Bearer ${token}`
-        }
-      });
-      
-      if (!response.ok) {
-        throw new Error('Failed to fetch user profile');
-      }
-      
-      const data = await response.json();
-      displayUserProfile(data);
-    } catch (error) {
-      console.error('Error fetching user profile:', error);
-    }
-  }
-
-  // Display user profile
-  function displayUserProfile(user) {
-    const profileImage = user.images && user.images.length > 0 ? user.images[0].url : 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==';
-    const displayName = user.display_name || 'Spotify User';
-    
-    userInfo.innerHTML = `
-      <img src="${profileImage}" alt="Profile" class="user-image">
-      <span class="user-name">${displayName}</span>
-    `;
-  }
+    userInfo.innerHTML = `<span class="user-name">${esc(me.user.name)}</span>`;
+    const load = () => { if (loaded) return; loaded = true; fetchSnapshots(); fetchLikedTracks(); };
+    const pill = document.getElementById('spotify-pill');
+    pill.addEventListener('click', load);
+    if (localStorage.getItem('ddms-tab') === 'spotify') load();
+  }).catch(() => {});
   
   // Fetch snapshots from our server
   async function fetchSnapshots() {
@@ -262,7 +204,7 @@ document.addEventListener('DOMContentLoaded', () => {
       console.error(`Error fetching tracks for snapshot ${snapshotId}:`, error);
       tracksContainer.innerHTML = `
         <div class="error-message">
-          <p>Failed to load tracks for this snapshot: ${error.message}</p>
+          <p>Failed to load tracks for this snapshot: ${esc(error.message)}</p>
           <p>Please try again later.</p>
         </div>
       `;
@@ -285,20 +227,20 @@ document.addEventListener('DOMContentLoaded', () => {
         <div class="track-item">
           <div class="track-number">${index + 1}</div>
           <div class="track-info">
-            <img src="${track.album_image || 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw=='}" alt="${track.album}" class="track-image">
+            <img src="${esc(track.album_image || 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==')}" alt="${esc(track.album)}" class="track-image">
             <div class="track-details">
-              <div class="track-name">${track.name}</div>
-              <div class="track-artist">${track.artist}</div>
+              <div class="track-name">${esc(track.name)}</div>
+              <div class="track-artist">${esc(track.artist)}</div>
             </div>
           </div>
-          <div class="track-album">${track.album}</div>
+          <div class="track-album">${esc(track.album)}</div>
           <div class="track-date-added">${formatDate(track.added_at)}</div>
           <div class="track-actions">
-            <a href="${track.spotify_url}" target="_blank" class="track-action-btn" title="Open in Spotify">
+            <a href="${esc(track.spotify_url)}" target="_blank" rel="noopener" class="track-action-btn" title="Open in Spotify">
               Open
             </a>
             ${track.preview_url ? `
-              <button class="track-action-btn play-preview" title="Play Preview" data-preview-url="${track.preview_url}" data-track-name="${track.name}" data-artist-name="${track.artist}" data-image-url="${track.album_image || 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw=='}">
+              <button class="track-action-btn play-preview" title="Play Preview" data-preview-url="${esc(track.preview_url)}" data-track-name="${esc(track.name)}" data-artist-name="${esc(track.artist)}" data-image-url="${esc(track.album_image || 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==')}">
                 Play
               </button>
             ` : ''}
@@ -316,12 +258,11 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   // Fetch liked tracks from our server endpoint
-  async function fetchLikedTracks(token) {
+  async function fetchLikedTracks() {
     try {
-      console.log('Fetching liked tracks with token...');
       loadingIndicator.classList.remove('hidden');
-      
-      const response = await fetch(`api/liked-tracks?access_token=${token}`);
+
+      const response = await fetch('api/liked-tracks');
       console.log('API response status:', response.status);
       
       if (!response.ok) {
@@ -349,7 +290,7 @@ document.addEventListener('DOMContentLoaded', () => {
       console.error('Error fetching liked tracks:', error);
       tracksContainer.innerHTML = `
         <div class="error-message">
-          <p>Failed to load your liked tracks: ${error.message}</p>
+          <p>Failed to load your liked tracks: ${esc(error.message)}</p>
           <p>Please try again later or check the console for more details.</p>
         </div>
       `;
@@ -429,20 +370,20 @@ document.addEventListener('DOMContentLoaded', () => {
         <div class="track-item">
           <div class="track-number">${index + 1}</div>
           <div class="track-info">
-            <img src="${albumImage}" alt="${track.album.name}" class="track-image">
+            <img src="${esc(albumImage)}" alt="${esc(track.album.name)}" class="track-image">
             <div class="track-details">
-              <div class="track-name">${track.name}</div>
-              <div class="track-artist">${artistNames}</div>
+              <div class="track-name">${esc(track.name)}</div>
+              <div class="track-artist">${esc(artistNames)}</div>
             </div>
           </div>
-          <div class="track-album">${track.album.name}</div>
+          <div class="track-album">${esc(track.album.name)}</div>
           <div class="track-date-added">${formatDate(item.added_at)}</div>
           <div class="track-actions">
-            <a href="${track.external_urls.spotify}" target="_blank" class="track-action-btn" title="Open in Spotify">
+            <a href="${esc(track.external_urls.spotify)}" target="_blank" rel="noopener" class="track-action-btn" title="Open in Spotify">
               Open
             </a>
             ${track.preview_url ? `
-              <button class="track-action-btn play-preview" title="Play Preview" data-preview-url="${track.preview_url}" data-track-name="${track.name}" data-artist-name="${artistNames}" data-image-url="${albumImage}">
+              <button class="track-action-btn play-preview" title="Play Preview" data-preview-url="${esc(track.preview_url)}" data-track-name="${esc(track.name)}" data-artist-name="${esc(artistNames)}" data-image-url="${esc(albumImage)}">
                 Play
               </button>
             ` : ''}

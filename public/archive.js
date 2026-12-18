@@ -29,9 +29,16 @@ document.addEventListener('DOMContentLoaded', () => {
     return [y ? plural(y, 'year') : '', months ? plural(months, 'month') : ''].filter(Boolean).join(' ');
   }
   const ago = ts => { const m = Math.floor((Date.now() - new Date(ts)) / 6e4); return m < 1 ? 'just now' : m < 60 ? `${plural(m, 'minute')} ago` : m < 48 * 60 ? `${plural(Math.floor(m / 60), 'hour')} ago` : `${plural(Math.floor(m / 1440), 'day')} ago`; };
+  // Every change carries the session's CSRF token (session.js put it in window.DDMS).
   const api = async (url, opts = {}) => {
-    const r = await fetch(String(url).replace(/^\//, ''), { headers: { 'Content-Type': 'application/json' }, ...opts, body: opts.body ? JSON.stringify(opts.body) : undefined });
+    const headers = { 'Content-Type': 'application/json' };
+    if (opts.method && opts.method !== 'GET' && window.DDMS) headers['X-CSRF-Token'] = window.DDMS.csrf;
+    const r = await fetch(String(url).replace(/^\//, ''), { ...opts, headers, body: opts.body ? JSON.stringify(opts.body) : undefined, credentials: 'same-origin' });
     const j = await r.json().catch(() => ({}));
+    if (r.status === 401 && window.DDMS && window.DDMS.user && !sessionStorage.getItem('ddms-relogin')) {
+      sessionStorage.setItem('ddms-relogin', '1');      // the session ended (logged out elsewhere, access removed): show the gate once
+      location.reload();
+    }
     if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
     return j;
   };
@@ -69,12 +76,12 @@ document.addEventListener('DOMContentLoaded', () => {
   // ---- sections ----
   // Today is the landing view. A reload within half an hour comes back to where he was (a typed
   // prompt or an open answer stays in front of him); after that the app opens on Today again.
-  const TABS = ['today', 'library', 'removed', 'ask', 'listening', 'spotify'];
+  const TABS = ['today', 'library', 'removed', 'ask', 'listening', 'spotify', 'people'];
   const OLD_TABS = { auto: 'listening', saved: 'ask' };
   $$('.archive-tab').forEach(t => t.addEventListener('click', () => showTab(t.dataset.atab)));
   function showTab(name) {
     name = OLD_TABS[name] || name;
-    if (!TABS.includes(name)) name = 'today';
+    if (!TABS.includes(name) || (name === 'people' && !isOwner())) name = 'today';
     $$('.archive-tab').forEach(x => { const on = x.dataset.atab === name; x.classList.toggle('active', on); x.setAttribute('aria-current', on ? 'page' : 'false'); });
     $$('.atab-content').forEach(x => x.classList.toggle('active', x.id === `atab-${name}`));
     localStorage.setItem('ddms-tab', name);
@@ -85,7 +92,9 @@ document.addEventListener('DOMContentLoaded', () => {
     if (name === 'ask') loadEarlier();
     if (name === 'listening') loadListening();
     if (name === 'spotify') loadSpotifyState();
+    if (name === 'people' && window.ddmsPeople) window.ddmsPeople.load();
   }
+  const isOwner = () => !!(window.DDMS && window.DDMS.user && window.DDMS.user.role === 'owner');
   // Links that work the same everywhere: a song row opens that song's record, a "go to" button
   // changes section, a playlist name opens that playlist where it lives.
   document.addEventListener('click', e => {
@@ -256,9 +265,9 @@ document.addEventListener('DOMContentLoaded', () => {
         </section>
         <section class="today-block">
           <h2 class="sec-title">Ask</h2>
-          <p class="hint">Ask the agent for songs or about your library. It reads this archive, your Spotify and the web.</p>
+          ${isOwner() ? `<p class="hint">Ask the agent for songs or about your library. It reads this archive, your Spotify and the web.</p>
           ${answer ? `<button type="button" class="btn link-row" data-open-playlist="${answer.id}" data-kind="prompt"><span>Last answer</span><b>${esc(answer.name)}</b><span>${esc(day(answer.created_at))}</span></button>` : ''}
-          <p class="row"><button type="button" class="btn btn-primary" data-goto="ask">Ask something</button></p>
+          <p class="row"><button type="button" class="btn btn-primary" data-goto="ask">Ask something</button></p>` : '<p class="hint">Ask is switched off for guests for now.</p>'}
         </section>
       </div></div>`;
   }
@@ -515,9 +524,8 @@ document.addEventListener('DOMContentLoaded', () => {
       st.classList.remove('is-error');
       st.textContent = 'Pushing to Spotify...';
       b.disabled = true;
-      const token = new URLSearchParams(location.hash.slice(1)).get('access_token');
-      try {
-        const r = await api(`/api/playlists/${b.dataset.id}/push-spotify`, { method: 'POST', body: { access_token: token } });
+      try {   // the server uses the Spotify login stored for this person; the page holds no token
+        const r = await api(`/api/playlists/${b.dataset.id}/push-spotify`, { method: 'POST', body: {} });
         st.textContent = `Created on Spotify (${plural(r.pushed, 'song')}${r.skipped_non_spotify ? `, ${r.skipped_non_spotify} not from Spotify left out` : ''}).`;
         b.remove();
       } catch (e) { st.textContent = `Not pushed: ${e.message}`; st.classList.add('is-error'); b.disabled = false; }
@@ -703,17 +711,22 @@ document.addEventListener('DOMContentLoaded', () => {
     } catch { if (el) el.textContent = ''; }
   }
 
-  libraryReady = loadLibrary();
-  libraryReady.then(() => {
-    const s = localStorage.getItem('ddms-open-song');
-    if (s && library.some(x => x.id === s)) openPanel(s);
-  }).catch(e => {
-    const msg = `<div class="empty"><h2>The archive did not load</h2><p>${esc(e.message)}. Is the server running?</p></div>`;
-    $('#lib-list').innerHTML = msg;
-    $('#today-view').innerHTML = msg;
-  });
-  // After a Spotify login the page comes back with a token in the hash: land on that section.
-  const lastTab = localStorage.getItem('ddms-tab'), lastAt = Number(localStorage.getItem('ddms-tab-at')) || 0;
-  const recent = !lastAt || Date.now() - lastAt < 30 * 60e3;
-  showTab(/access_token=|error=/.test(location.hash) ? 'spotify' : (lastTab && recent ? lastTab : 'today'));
+  // Nothing loads until session.js knows who is looking; with no login the gate is shown instead.
+  window.ddmsReady.then(me => {
+    if (!me.user) return;
+    sessionStorage.removeItem('ddms-relogin');
+    libraryReady = loadLibrary();
+    libraryReady.then(() => {
+      const s = localStorage.getItem('ddms-open-song');
+      if (s && library.some(x => x.id === s)) openPanel(s);
+    }).catch(e => {
+      const msg = `<div class="empty"><h2>The archive did not load</h2><p>${esc(e.message)}. Is the server running?</p></div>`;
+      $('#lib-list').innerHTML = msg;
+      $('#today-view').innerHTML = msg;
+    });
+    // #people comes from the owner pages; an error from a login lands on the Spotify section.
+    const lastTab = localStorage.getItem('ddms-tab'), lastAt = Number(localStorage.getItem('ddms-tab-at')) || 0;
+    const recent = !lastAt || Date.now() - lastAt < 30 * 60e3;
+    showTab(location.hash === '#people' ? 'people' : /error=/.test(location.hash) ? 'spotify' : (lastTab && recent ? lastTab : 'today'));
+  }).catch(() => { /* session.js shows the problem */ });
 });
