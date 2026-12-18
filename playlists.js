@@ -17,7 +17,11 @@ function compactLibrary() {
   const notes = db.getAllNotesBySong();
   const events = db.getListenEvents();
   const hours = new Map();
+  const playDays = new Map();           // song -> Set of YYYY-MM-DD it was played on
   for (const e of events) {
+    const d = moment(e.played_at).format('YYYY-MM-DD');
+    if (!playDays.has(e.song_id)) playDays.set(e.song_id, new Set());
+    playDays.get(e.song_id).add(d);
     const dp = clustering.daypart(e.played_at).key;
     const m = hours.get(e.song_id) || {};
     m[dp] = (m[dp] || 0) + 1;
@@ -31,9 +35,18 @@ function compactLibrary() {
     if (s.album) parts.push(`album: ${s.album}`);
     if (s.plays) {
       const dp = Object.entries(hours.get(s.id) || {}).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k} ${v}`).join(', ');
-      parts.push(`plays: ${s.plays} (${dp}), last ${moment(s.last_played).format('YYYY-MM-DD')}`);
+      const days = [...(playDays.get(s.id) || [])].sort();
+      const sinceLast = moment().startOf('day').diff(moment(s.last_played).startOf('day'), 'days');
+      parts.push(`plays: ${s.plays} (${dp}), last played ${moment(s.last_played).format('YYYY-MM-DD')} = ${sinceLast} days ago, played on: ${days.slice(-12).join(' ')}`);
     }
-    if (s.in_liked) parts.push('liked');
+    // When he liked it on Spotify = how long it has been in his library. Exact, from Spotify, back to his first like.
+    if (s.liked_added_at) {
+      const yrs = moment().diff(moment(s.liked_added_at), 'days') / 365.25;
+      parts.push(`in library since ${moment(s.liked_added_at).format('YYYY-MM-DD')} = ${yrs.toFixed(1)} years`);
+    } else {
+      parts.push('in library since: unknown (not a Spotify like)');
+    }
+    if (s.source === 'spotify' && s.liked_added_at && !s.in_liked) parts.push('REMOVED from Spotify likes, kept here');
     if (notes[s.id]) parts.push(`his notes: ${noteText(notes[s.id])}`);
     return parts.join(' | ');
   });
@@ -53,8 +66,8 @@ const PICK_SCHEMA = {
 async function promptPlaylist(prompt, { maxSongs = 25 } = {}) {
   const lib = compactLibrary();
   if (!lib.count) throw Object.assign(new Error('Your library is empty: log in with Spotify or import listening history first.'), { status: 400 });
-  const system = 'You build playlists for one person strictly from HIS OWN library. You may only use ids that appear in the library list. Never invent songs. His notes on songs are the strongest signal of what a song means to him.';
-  const user = `His request: ${prompt}\n\nPick up to ${maxSongs} songs from his library below that fit the request, best first. If few fit, return few. Give a short name, a one-sentence description, and for each song a short reason.\n\nLibrary (id | title | artist | source | extra):\n${lib.text}`;
+  const system = 'You build playlists for one person strictly from HIS OWN library. You may only use ids that appear in the library list. Never invent songs. His notes on songs are the strongest signal of what a song means to him. Every line carries facts computed for you: when the song entered his library ("in library since ... = N years") and when he played it ("last played ... = N days ago", "played on: dates"). When his request has a condition about dates, age in the library or recent plays, apply it exactly from those fields: a song qualifies only if its own fields meet the condition. Release year, era or how old a song sounds is never a substitute for a field. A song with no play data has not been played as far as this archive knows. If no song meets the condition, return an empty list and say so in the description; if the data cannot answer the request, say exactly which field is missing.';
+  const user = `Today is ${moment().format('YYYY-MM-DD')}. Listening history in this archive starts ${(db.getListenEvents()[0] || {}).played_at ? moment(db.getListenEvents().map(e => e.played_at).sort()[0]).format('YYYY-MM-DD') : 'nowhere yet'}.\nHis request: ${prompt}\n\nPick up to ${maxSongs} songs from his library below that fit the request, best first. If few fit, return few. Give a short name, a one-sentence description, and for each song a short reason.\n\nLibrary (id | title | artist | source | extra):\n${lib.text}`;
   const r = await llm.completeJSON({ purpose: 'prompt-playlist', system, prompt: user, schema: PICK_SCHEMA });
   const seen = new Set();
   const items = [];
