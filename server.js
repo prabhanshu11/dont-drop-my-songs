@@ -30,6 +30,8 @@ const tokenAuth = (extra) => HAS_SECRET
   ? { data: extra, headers: { 'Authorization': 'Basic ' + Buffer.from(CLIENT_ID + ':' + CLIENT_SECRET).toString('base64'), 'Content-Type': 'application/x-www-form-urlencoded' } }
   : { data: { ...extra, client_id: CLIENT_ID }, headers: { 'Content-Type': 'application/x-www-form-urlencoded' } };
 const REDIRECT_URI = process.env.REDIRECT_URI;
+// When the app is shown under a path of a website (e.g. /songs), redirects go back to that path.
+const BASE_PATH = (process.env.BASE_PATH || '').replace(/\/+$/, '');
 
 // Middleware
 app.use(cors({
@@ -93,7 +95,7 @@ app.get('/callback', async (req, res) => {
 
   if (error) {
     console.error('Error returned from Spotify:', error);
-    res.redirect('/#' +
+    res.redirect(BASE_PATH + '/#' +
       querystring.stringify({
         error: error
       }));
@@ -102,7 +104,7 @@ app.get('/callback', async (req, res) => {
 
   if (state === null) {
     console.error('State mismatch in callback');
-    res.redirect('/#' +
+    res.redirect(BASE_PATH + '/#' +
       querystring.stringify({
         error: 'state_mismatch'
       }));
@@ -133,7 +135,7 @@ app.get('/callback', async (req, res) => {
     const { access_token, refresh_token } = tokenResponse.data;
 
     // Redirect to the frontend with tokens as URL parameters
-    res.redirect('/#' +
+    res.redirect(BASE_PATH + '/#' +
       querystring.stringify({
         access_token: access_token,
         refresh_token: refresh_token
@@ -144,7 +146,7 @@ app.get('/callback', async (req, res) => {
       console.error('Error response data:', error.response.data);
       console.error('Error response status:', error.response.status);
     }
-    res.redirect('/#' +
+    res.redirect(BASE_PATH + '/#' +
       querystring.stringify({
         error: 'invalid_token'
       }));
@@ -525,7 +527,8 @@ try { console.log('local listening history import:', JSON.stringify(importLocalH
 // Only from this machine and only with the one-run token agent.js hands to its own child process.
 const agent = require('./agent');
 function agentOnly(req, res, next) {
-  const local = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress);
+  // Requests that came through the website's proxy carry X-Forwarded-For: never agent calls.
+  const local = !req.get('x-forwarded-for') && ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress);
   if (!local || !agent.checkToken(req.get('x-agent-token') || '')) return res.status(403).json({ error: 'agent tools are only available to a running playlist agent' });
   next();
 }
@@ -561,7 +564,7 @@ app.post('/api/agent/spotify', agentOnly, wrap(async (req, res) => {
   }
 }));
 
-app.listen(PORT, '0.0.0.0', () => {
+app.listen(PORT, process.env.HOST || '0.0.0.0', () => {
   console.log(`Server is running on http://localhost:${PORT}`);
   console.log(`Scheduled job will run at midnight every day`);
 });

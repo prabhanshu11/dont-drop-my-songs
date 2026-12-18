@@ -109,7 +109,7 @@ document.addEventListener('DOMContentLoaded', () => {
   // Store refresh token for scheduled updates
   async function storeRefreshToken(token) {
     try {
-      await fetch('/api/store-refresh-token', {
+      await fetch('api/store-refresh-token', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json'
@@ -156,7 +156,7 @@ document.addEventListener('DOMContentLoaded', () => {
   // Fetch snapshots from our server
   async function fetchSnapshots() {
     try {
-      const response = await fetch('/api/snapshots');
+      const response = await fetch('api/snapshots');
       
       if (!response.ok) {
         throw new Error('Failed to fetch snapshots');
@@ -250,7 +250,7 @@ document.addEventListener('DOMContentLoaded', () => {
     try {
       loadingIndicator.classList.remove('hidden');
       
-      const response = await fetch(`/api/liked-tracks?snapshot_id=${snapshotId}`);
+      const response = await fetch(`api/liked-tracks?snapshot_id=${snapshotId}`);
       
       if (!response.ok) {
         throw new Error('Failed to fetch snapshot tracks');
@@ -321,7 +321,7 @@ document.addEventListener('DOMContentLoaded', () => {
       console.log('Fetching liked tracks with token...');
       loadingIndicator.classList.remove('hidden');
       
-      const response = await fetch(`/api/liked-tracks?access_token=${token}`);
+      const response = await fetch(`api/liked-tracks?access_token=${token}`);
       console.log('API response status:', response.status);
       
       if (!response.ok) {

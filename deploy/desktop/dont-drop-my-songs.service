@@ -1,0 +1,20 @@
+[Unit]
+Description=Don't Drop My Songs (archive of liked songs, 127.0.0.1:51912)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Programs/dont-drop-my-songs
+# .env (not in git): CLIENT_ID, REDIRECT_URI=https://prabhanshu.space/songs/callback
+Environment=PORT=51912 HOST=127.0.0.1 BASE_PATH=/songs
+# The Ask agent runs `claude -p` with his login on this machine.
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
+ExecStart=/usr/bin/node server.js
+Restart=always
+RestartSec=10
+StandardOutput=append:%h/logs/dont-drop-my-songs.log
+StandardError=append:%h/logs/dont-drop-my-songs.log
+
+[Install]
+WantedBy=default.target

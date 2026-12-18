@@ -30,7 +30,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
   const ago = ts => { const m = Math.floor((Date.now() - new Date(ts)) / 6e4); return m < 1 ? 'just now' : m < 60 ? `${plural(m, 'minute')} ago` : m < 48 * 60 ? `${plural(Math.floor(m / 60), 'hour')} ago` : `${plural(Math.floor(m / 1440), 'day')} ago`; };
   const api = async (url, opts = {}) => {
-    const r = await fetch(url, { headers: { 'Content-Type': 'application/json' }, ...opts, body: opts.body ? JSON.stringify(opts.body) : undefined });
+    const r = await fetch(String(url).replace(/^\//, ''), { headers: { 'Content-Type': 'application/json' }, ...opts, body: opts.body ? JSON.stringify(opts.body) : undefined });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
     return j;

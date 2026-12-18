@@ -1,0 +1,19 @@
+[Unit]
+Description=SSH tunnel: songs app (desktop:51912 -> VPS 127.0.0.1:9012, shown at prabhanshu.space/songs/)
+After=network-online.target dont-drop-my-songs.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/ssh -N -T \
+    -o ExitOnForwardFailure=yes \
+    -o ServerAliveInterval=30 \
+    -o ServerAliveCountMax=3 \
+    -o BatchMode=yes \
+    -R 127.0.0.1:9012:127.0.0.1:51912 \
+    root@72.60.218.33
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
