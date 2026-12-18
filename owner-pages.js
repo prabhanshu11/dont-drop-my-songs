@@ -38,7 +38,16 @@ function actions(base, r, csrf, slots, job) {
   }
   if (['pending', 'approved'].includes(r.status)) out.push(form('decline', 'Decline'));
   if (r.status === 'failed' || (r.status === 'removing' && job && job.status === 'failed')) out.push(form('retry', 'Try again', 'btn-primary'));
-  return out.length ? `<div class="row owner-actions">${out.join('')}</div>` : '';
+  // Approved, active, or failed after an add: there may be an entry on Spotify's list, so the place can be freed.
+  // A tick before the button, so one stray tap on a phone does not remove anyone.
+  if (['approved', 'active', 'failed'].includes(r.status)) {
+    out.push(`<form method="post" action="${base}/owner/requests/${r.id}/remove" class="remove-form">
+      <input type="hidden" name="_csrf" value="${esc(csrf)}">
+      <label class="sure"><input type="checkbox" name="sure" value="1" required> Yes, remove</label>
+      <button class="btn" type="submit">Remove access</button></form>`);
+  }
+  const rows = out.length ? `<div class="row owner-actions">${out.join('')}</div>` : '';
+  return rows + (['approved', 'active', 'failed'].includes(r.status) ? '<p class="hint">Remove access stops them here at once; the worker then takes them off Spotify\'s list and the place frees up when it reports done.</p>' : '');
 }
 
 function requestPage(base, r, { csrf, slots, job, flash }) {

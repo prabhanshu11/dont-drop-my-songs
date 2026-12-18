@@ -178,12 +178,16 @@
     try { d = await call('api/owner/people'); } catch (e) { el.innerHTML = `<p class="status is-error">${esc(e.message)}</p>`; return; }
     const full = d.slots.free <= 0;
     const reqs = d.requests.filter(r => r.note !== 'added outside this app' || r.status !== 'active');
+    // Waiting on the worker: approved/adding/removing (a removal whose job failed waits on you, not on it).
+    const waiting = d.requests.some(r => ['approved', 'adding'].includes(r.status) || (r.status === 'removing' && !(r.job && r.job.status === 'failed')));
     const reqHtml = r => {
       const btn = (act, label, cls = '', dis = '') => `<button type="button" class="btn ${cls}" data-act="${act}" data-id="${r.id}" ${dis ? `disabled aria-describedby="full-why"` : ''}>${label}</button>`;
       const acts = [];
       if (['pending', 'declined'].includes(r.status)) acts.push(btn('approve', 'Approve', 'btn-primary', full));
       if (['pending', 'approved'].includes(r.status)) acts.push(btn('decline', 'Decline'));
       if (r.status === 'failed' || (r.status === 'removing' && r.job && r.job.status === 'failed')) acts.push(btn('retry', 'Try again', 'btn-primary'));
+      // Approved, active, or failed after an add: an entry on Spotify's list may exist even if they never logged in.
+      if (['approved', 'active', 'failed'].includes(r.status)) acts.push(btn('remove', 'Remove access'));
       return `<article class="person">
         <div class="person-main"><h3 class="person-name">${esc(r.name)}</h3><p class="person-mail breakable">${esc(r.email)}</p>
           ${r.note ? `<p class="person-note">${esc(r.note)}</p>` : ''}
@@ -199,19 +203,30 @@
         <div class="row person-acts">${u.role === 'user' && u.status === 'active' ? `<button type="button" class="btn" data-remove="${esc(u.spotify_id)}">Remove access</button>` : ''}</div></article>`;
     };
     el.innerHTML = `<p class="figure">${d.slots.used} <span class="figure-unit">of ${d.slots.total} places used</span></p>
-      <p class="lede">Places on Spotify's list for his app (he does not count). A place frees up only when the worker has taken the person off Spotify.</p>
-      ${full ? `<p class="notice" id="full-why"><strong>All places are used.</strong> Approve is off and the public page takes no new requests until someone is removed.</p>` : ''}
+      <p class="lede">Places on Spotify's list for your app (you do not count). A place frees up only when the worker has taken the person off Spotify.</p>
+      ${full ? `<p class="notice" id="full-why"><strong>All places are used.</strong> Approve is off and the public page takes no new requests until you remove someone.</p>` : ''}
+      ${waiting ? '<p class="hint">The worker is busy with a request; this page refreshes every 10 seconds until it reports.</p>' : ''}
       <h2 class="sec-title">Requests <span class="count">${reqs.length}</span></h2>
       ${reqs.map(reqHtml).join('') || '<p class="hint">No requests yet.</p>'}
       <h2 class="sec-title">People with an archive <span class="count">${d.users.length}</span></h2>
       ${d.users.map(userHtml).join('') || '<p class="hint">Nobody has logged in yet.</p>'}
       <p class="status" id="people-status" role="status"></p>`;
+    clearTimeout(peopleTimer);
+    if (waiting) peopleTimer = setTimeout(refreshPeople, 10000);
+  }
+  // Every 10 s while the worker has something in hand, only while People is the open section and the
+  // tab is visible, and never while a "Tap again to remove" is armed (that would undo the first tap).
+  let peopleTimer = null;
+  function refreshPeople() {
+    if (!$('#atab-people') || !$('#atab-people').classList.contains('active')) return;
+    if (document.hidden || $('#people-view [data-confirm="1"]')) { peopleTimer = setTimeout(refreshPeople, 10000); return; }
+    loadPeople();
   }
   document.addEventListener('click', async e => {
     const a = e.target.closest('#people-view [data-act], #people-view [data-remove]');
     if (!a) return;
     const st = $('#people-status');
-    if (a.dataset.remove && a.dataset.confirm !== '1') {     // two taps, no hover, no dialog
+    if ((a.dataset.remove || a.dataset.act === 'remove') && a.dataset.confirm !== '1') {     // two taps, no hover, no dialog
       a.dataset.confirm = '1';
       a.textContent = 'Tap again to remove access';
       a.classList.add('btn-primary');

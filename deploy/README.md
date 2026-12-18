@@ -73,7 +73,7 @@ browser -> prabhanshu.space nginx: location /songs/ (public; the app is the gate
 |---|---|
 | public | `GET /` + static files, `GET /api/me`, `GET /login`, `GET /callback`, `POST /logout`, `POST /api/access-requests`, `GET /api/access-requests/status` (X-Request-Token), `GET /owner-login` (X-Songs-Owner) |
 | any logged-in person, own database only | `GET /api/liked-tracks`, `/api/snapshots`, `/api/library`, `/api/dropped`, `/api/removed`, `/api/songs/:id`, `/api/songs/:id/notes`, `POST /api/songs/:id/notes`, `PUT /api/notes/:id`, `GET /api/listening/summary`, `/api/listening/recent`, `/api/playlists`, `/api/playlists/:id`, `/api/clusters`, `POST /api/playlists/auto` (Claude names only the owner's), `POST /api/playlists/:id/push-spotify` |
-| owner only | `POST /api/playlists/prompt` (Ask), `POST /api/import/local-history`, `POST /api/import/recently-played`, `GET /api/history-test`, `GET /owner/requests`, `GET /owner/requests/:id`, `POST /owner/requests/:id/(approve|decline|retry)`, `GET /api/owner/people`, `POST /api/owner/requests/:id/(approve|decline|retry)`, `POST /api/owner/users/:id/remove` |
+| owner only | `POST /api/playlists/prompt` (Ask), `POST /api/import/local-history`, `POST /api/import/recently-played`, `GET /api/history-test`, `GET /owner/requests`, `GET /owner/requests/:id`, `POST /owner/requests/:id/(approve|decline|retry|remove)`, `GET /api/owner/people`, `POST /api/owner/requests/:id/(approve|decline|retry|remove)`, `POST /api/owner/users/:id/remove` |
 | agent (loopback, no X-Forwarded-For, one-run token) | `POST /api/agent/sql`, `POST /api/agent/spotify` (owner's data and login only) |
 | worker (loopback, no proxy headers, X-Worker-Token) | `GET /api/worker/next-approval`, `POST /api/worker/approval/:id` |
 | removed | `POST /api/store-refresh-token` (the callback stores the login itself) |
@@ -106,6 +106,7 @@ browser -> prabhanshu.space nginx: location /songs/ (public; the app is the gate
 ## Request states
 
 `pending` -> (he approves) `approved` -> (worker leases) `adding` -> `active` | `failed`;
-`pending` -> `declined`; Remove access: `active` -> `removing` -> `removed`.
+`pending` -> `declined`; Remove access (on a person under People, or on a request in approved/active/failed,
+also for someone who never logged in): -> `removing` -> `removed`.
 Places used = requests in approved/adding/active/removing + guests he added on the dashboard himself.
 When none is free the public page takes no requests and Approve is off.

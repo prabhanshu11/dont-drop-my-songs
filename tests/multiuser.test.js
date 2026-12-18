@@ -592,6 +592,48 @@ test('review 7 + notifier command line: links in guest text are defanged; a spac
   assert.match(lines[lines.length - 1], /^Approve or decline: https:\/\/example\.test\/songs\/owner\/requests\/9$/);
 });
 
+test('Remove access on a request whose person never logged in: owner-only POST with CSRF, remove job by email, place freed when the worker is done', async () => {
+  const W = { 'x-worker-token': process.env.SONGS_WORKER_TOKEN };
+  const w = new Browser();
+  while ((await w.req('GET', '/api/worker/next-approval', { headers: W })).status === 200) { /* drain */ }
+  const o = await ownerBrowser();
+  const { id } = await newRequest('Never Logged', 'never.logged@example.com', '10.12.1.1');
+  await o.json('POST', `/api/owner/requests/${id}/approve`, { json: {} });
+  const add = await w.json('GET', '/api/worker/next-approval', { headers: W });
+  await w.json('POST', `/api/worker/approval/${add.body.id}`, { headers: W, json: { ok: true } });
+  assert.strictEqual(reg.getRequest(id).status, 'active');
+  const used = reg.slots().used;
+  // the server-rendered page offers it as a POST form with the CSRF token; a GET does nothing
+  const html = await (await o.req('GET', `/owner/requests/${id}`)).text();
+  assert.match(html, new RegExp(`action="/owner/requests/${id}/remove"`));
+  await o.req('GET', `/owner/requests/${id}/remove`);
+  assert.strictEqual(reg.getRequest(id).status, 'active');
+  const guest = new Browser(); await guest.login('guest1');
+  assert.strictEqual((await guest.json('POST', `/api/owner/requests/${id}/remove`, { json: {} })).status, 403, 'guest refused');
+  assert.strictEqual((await o.req('POST', `/owner/requests/${id}/remove`, { form: { _csrf: 'forged', sure: '1' } })).status, 403, 'no CSRF, no removal');
+  assert.strictEqual(reg.getRequest(id).status, 'active');
+  const csrf = /name="_csrf" value="([^"]+)"/.exec(html)[1];
+  const done = await o.req('POST', `/owner/requests/${id}/remove`, { form: { _csrf: csrf, sure: '1' } });
+  assert.strictEqual(done.status, 303);
+  assert.strictEqual(done.headers.get('location'), `/owner/requests/${id}?done=remove`);
+  assert.strictEqual(reg.getRequest(id).status, 'removing');
+  assert.strictEqual(reg.slots().used, used, 'still counted while removing');
+  const job = await w.json('GET', '/api/worker/next-approval', { headers: W });
+  assert.deepStrictEqual(job.body, { id, kind: 'remove', name: 'Never Logged', email: 'never.logged@example.com' });
+  await w.json('POST', `/api/worker/approval/${id}`, { headers: W, json: { ok: true } });
+  assert.strictEqual(reg.getRequest(id).status, 'removed');
+  assert.strictEqual(reg.slots().used, used - 1, 'place freed');
+  // the JSON route (People page) does the same for an approved one; a pending one has nothing to remove
+  const second = await newRequest('Approved Only', 'approved.only@example.com', '10.12.1.2');
+  await o.json('POST', `/api/owner/requests/${second.id}/approve`, { json: {} });
+  assert.strictEqual((await o.json('POST', `/api/owner/requests/${second.id}/remove`, { json: {} })).body.status, 'removing');
+  const r2 = await w.json('GET', '/api/worker/next-approval', { headers: W });
+  assert.strictEqual(r2.body.kind, 'remove', 'the queued add was replaced by the remove');
+  await w.json('POST', `/api/worker/approval/${second.id}`, { headers: W, json: { ok: true } });
+  const third = await newRequest('Still Pending', 'still.pending@example.com', '10.12.1.3');
+  assert.strictEqual((await o.json('POST', `/api/owner/requests/${third.id}/remove`, { json: {} })).status, 409);
+});
+
 test('review 9: the owner session from the GitHub header lasts one day', async () => {
   const o = new Browser();
   const r = await o.req('GET', '/owner-login', { headers: { 'x-songs-owner': process.env.OWNER_PROXY_SECRET } });

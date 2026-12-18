@@ -376,8 +376,9 @@ function createApp({ registry } = {}) {
     res.type('html').send(pages.requestPage(BASE_PATH, r, { csrf: req.csrf, slots: reg.slots(), job: reg.lastJob(r.id), flash: DONE_WORDS[req.query.done] || '' }));
   });
 
-  const ACTIONS = { approve: id => reg.approve(id), decline: id => reg.decline(id), retry: id => reg.retry(id) };
+  const ACTIONS = { approve: id => reg.approve(id), decline: id => reg.decline(id), retry: id => reg.retry(id), remove: id => reg.removeRequest(id) };
   const DONE_WORDS = { approve: 'Approved. The worker adds them on Spotify next.', decline: 'Declined.', retry: 'Queued again for the worker.',
+    remove: 'Access removed here. The worker takes them off Spotify\'s list next; the place frees up when it reports done.',
     refused: 'Not done: the request changed since this page was loaded, or all places on Spotify\'s list are used. Its status is above.' };
   app.post('/owner/requests/:id/:action', (req, res) => {
     if (!req.session || req.session.role !== 'owner') return res.status(403).type('text').send('Owner only.');

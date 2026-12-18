@@ -367,6 +367,9 @@ body.is-gate .top { grid-template-columns: 1fr auto; grid-template-areas: "mark 
 .owner-nav { grid-area: tools; display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
 .owner-page main { max-width: 900px; }
 .owner-actions form { margin: 0; }
+.remove-form { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.remove-form .sure { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 12px; border: 1px dashed var(--line-strong); border-radius: var(--r); font-weight: 600; cursor: pointer; }
+.remove-form .sure input { width: 22px; min-height: 22px; height: 22px; margin: 0; }
 .note-text { max-width: 70ch; white-space: pre-wrap; overflow-wrap: anywhere; }
 .request-list { margin-top: 18px; border-top: 3px solid var(--ink); }
 .request-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr) auto auto; gap: 6px 16px; align-items: center; min-height: 56px; padding: 8px 0; border-bottom: 1px solid var(--line); text-decoration: none; }

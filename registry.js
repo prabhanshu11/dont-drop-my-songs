@@ -230,6 +230,25 @@ function openRegistry(p = process.env.SONGS_REGISTRY_DB || path.join(__dirname, 
     });
   }
 
+  // Remove access by REQUEST: for someone approved or added on Spotify who may never have logged in
+  // (so has no line under "People with an archive"). Same remove job, by the request's email; the
+  // place stays counted (status removing) until the worker reports it done. A person who did log in
+  // with that email stops at once here too.
+  const REMOVABLE = ['approved', 'active', 'failed'];
+  function removeRequest(id) {
+    return tx(() => {
+      const r = getRequest(id);
+      if (!r) throw fail(404, 'no such request');
+      if (!REMOVABLE.includes(r.status)) throw fail(409, `This request is ${r.status}, so there is no access to remove now.`);
+      for (const u of all("SELECT spotify_id FROM users WHERE role = 'user' AND status = 'active' AND (request_id = ? OR lower(email) = lower(?))", r.id, r.email)) {
+        run("UPDATE users SET status = 'removed' WHERE spotify_id = ?", u.spotify_id);
+        run('DELETE FROM sessions WHERE spotify_id = ?', u.spotify_id);
+      }
+      queueJob(r.id, 'remove');                       // cancels a still-queued add for it
+      return setRequestStatus(r.id, 'removing', '');
+    });
+  }
+
   // ---------- worker jobs ----------
   function requeueExpired() {
     const t = Date.now();
@@ -300,7 +319,7 @@ function openRegistry(p = process.env.SONGS_REGISTRY_DB || path.join(__dirname, 
 
   return {
     db, getUser, upsertUser, activeUsers, listUsers, setUserCheck, slots,
-    getRequest, requestByToken, listRequests, createRequest, setRequestStatus, approve, decline, retry, removeUser,
+    getRequest, requestByToken, listRequests, createRequest, setRequestStatus, approve, decline, retry, removeUser, removeRequest, REMOVABLE,
     leaseNextJob, finishJob, lastJob, requeueExpired,
     createSession, getSession, deleteSession,
     saveOauthState, getOauthState, nonceMatches, finishOauthState,
