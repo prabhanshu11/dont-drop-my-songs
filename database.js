@@ -418,6 +418,23 @@ function getPlaylist(id) {
   return p;
 }
 
+// Which saved playlists and answers a song is in: the link from a song back to where it was picked.
+function getPlaylistsForSong(songId) {
+  return conn().prepare(`
+    SELECT p.id, p.name, p.kind, p.created_at FROM playlist_items pi JOIN playlists p ON p.id = pi.playlist_id
+    WHERE pi.song_id = ? ORDER BY p.id DESC
+  `).all(songId);
+}
+
+// The latest plays, newest first, each with its song: "what have I been listening to".
+function getRecentPlays(limit = 200) {
+  return conn().prepare(`
+    SELECT e.played_at, e.listened_s, s.id, s.title, s.artist, s.album, s.album_image, s.liked_added_at, s.in_liked,
+      (SELECT COUNT(*) FROM notes n WHERE n.song_id = s.id) AS note_count
+    FROM listen_events e JOIN songs s ON s.id = e.song_id ORDER BY e.played_at DESC LIMIT ?
+  `).all(limit);
+}
+
 function listPlaylists() {
   return conn().prepare(`
     SELECT p.*, (SELECT COUNT(*) FROM playlist_items pi WHERE pi.playlist_id = p.id) AS size
@@ -454,6 +471,6 @@ module.exports = {
   wasSnapshotTakenToday, isMoreThan24HoursSinceLastSnapshot, getDroppedSongs, getRemovalReport,
   addListenEvent, getListenEvents, listenStats,
   addNote, getNote, updateNote, getNotes, getAllNotesBySong,
-  savePlaylist, getPlaylist, listPlaylists, setPlaylistSpotifyId,
+  savePlaylist, getPlaylist, listPlaylists, setPlaylistSpotifyId, getPlaylistsForSong, getRecentPlays,
   logLlmCall, kvGet, kvSet,
 };

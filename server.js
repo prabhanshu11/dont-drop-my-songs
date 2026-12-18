@@ -423,7 +423,7 @@ app.get('/api/songs/:id', wrap((req, res) => {
   const song = db.getSong(req.params.id);
   if (!song) return res.status(404).json({ error: 'no such song' });
   const events = db.getListenEvents().filter(e => e.song_id === song.id);
-  res.json({ song, notes: db.getNotes(song.id), plays: events.map(e => ({ played_at: e.played_at, listened_s: e.listened_s, origin: e.origin })) });
+  res.json({ song, notes: db.getNotes(song.id), playlists: db.getPlaylistsForSong(song.id), plays: events.map(e => ({ played_at: e.played_at, listened_s: e.listened_s, origin: e.origin })) });
 }));
 
 // mm:ss / m:ss / seconds / '' -> seconds or null
@@ -462,6 +462,7 @@ app.get('/api/listening/summary', wrap((req, res) => {
   });
 }));
 
+app.get('/api/listening/recent', wrap((req, res) => res.json({ plays: db.getRecentPlays(Math.min(Number(req.query.limit) || 200, 1000)), stats: db.listenStats() })));
 app.post('/api/import/local-history', wrap((req, res) => res.json(importLocalHistory())));
 app.post('/api/import/recently-played', wrap(async (req, res) => res.json(await pollRecentlyPlayed())));
 

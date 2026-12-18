@@ -20,11 +20,11 @@
     <header class="top">
       <h1 class="wordmark">Don't Drop My Songs</h1>
       <nav class="sections" aria-label="Sections">
-        <button type="button" class="archive-tab active" data-atab="library">Library <span id="lib-count" class="count">0</span></button>
+        <button type="button" class="archive-tab active" data-atab="today">Today</button>
+        <button type="button" class="archive-tab" data-atab="library">Library <span id="lib-count" class="count">0</span></button>
         <button type="button" class="archive-tab" data-atab="removed">Removed <span id="nav-removed" class="count">0</span></button>
         <button type="button" class="archive-tab" data-atab="ask">Ask</button>
-        <button type="button" class="archive-tab" data-atab="auto">Automatic</button>
-        <button type="button" class="archive-tab" data-atab="saved">Playlists</button>
+        <button type="button" class="archive-tab" data-atab="listening">Listening</button>
       </nav>
       <div class="top-tools">
         <button type="button" class="archive-tab tool-btn" data-atab="spotify" id="spotify-pill">Spotify</button>
@@ -33,8 +33,13 @@
     </header>
 
     <main id="archive-section">
-      <!-- Library: every song the archive has kept, with or without a Spotify login. -->
-      <section class="atab-content active" id="atab-library">
+      <!-- Today: what changed, without a tap. Removed songs, new likes, late plays, the last answer. -->
+      <section class="atab-content active" id="atab-today">
+        <div id="today-view"></div>
+      </section>
+
+      <!-- Library: the log of likes. Every song the archive has kept, with the moment it was liked. -->
+      <section class="atab-content" id="atab-library">
         <div class="lib-head">
           <div class="lib-figure">
             <p class="figure"><span id="lib-total">0</span> <span class="figure-unit">songs kept</span></p>
@@ -44,17 +49,12 @@
         </div>
         <div class="lib-tools">
           <div class="chips" role="group" aria-label="Show">
-            <button type="button" class="chip" data-filter="all" aria-pressed="true">By like date <span id="count-all" class="count">0</span></button>
-            <button type="button" class="chip" data-filter="played" aria-pressed="false">Played <span id="count-played" class="count">0</span></button>
+            <button type="button" class="chip" data-filter="all" aria-pressed="true">All, by like date <span id="count-all" class="count">0</span></button>
             <button type="button" class="chip" data-filter="notes" aria-pressed="false">With notes <span id="count-notes" class="count">0</span></button>
           </div>
           <input type="search" id="lib-search" aria-label="Search kept songs" placeholder="Search title, artist, album" autocomplete="off">
         </div>
-        <p id="listening-banner" class="ledger-line"></p>
-        <div class="lib-layout">
-          <div id="lib-list" aria-live="polite"></div>
-          <aside id="song-panel" class="idle" aria-label="Song"></aside>
-        </div>
+        <div id="lib-list" aria-live="polite"></div>
       </section>
 
       <!-- Removed: songs gone from the Spotify likes that the archive still remembers. -->
@@ -80,10 +80,16 @@
           <p id="ask-status" class="status" role="status"></p>
         </div>
         <div id="ask-result"></div>
+        <h2 class="sec-title" id="ask-earlier-title">Earlier answers <span id="saved-count" class="count"></span></h2>
+        <div id="ask-earlier" class="fold-list"></div>
       </section>
 
-      <section class="atab-content" id="atab-auto">
-        <h2 class="view-title">Groups from when you listen</h2>
+      <!-- Listening: what was played lately, the groups that come out of it, and the groups he saved. -->
+      <section class="atab-content" id="atab-listening">
+        <h2 class="view-title">What you have been playing</h2>
+        <p id="listening-banner" class="ledger-line"></p>
+        <div id="recent-plays"></div>
+        <h2 class="sec-title">Groups from when you listen</h2>
         <p class="hint">Part of day, sittings, songs played together. They are worked out the same way every time. Claude only gives them names.</p>
         <div id="auto-summary" class="ledger-line"></div>
         <div class="row">
@@ -91,11 +97,8 @@
           <span id="auto-status" class="status" role="status"></span>
         </div>
         <div id="auto-clusters" class="card-grid"></div>
-      </section>
-
-      <section class="atab-content" id="atab-saved">
-        <h2 class="view-title">Playlists <span id="saved-count" class="count"></span></h2>
-        <div id="saved-list"></div>
+        <h2 class="sec-title" id="saved-title">Saved groups <span id="auto-saved-count" class="count"></span></h2>
+        <div id="saved-list" class="fold-list"></div>
       </section>
 
       <section class="atab-content" id="atab-spotify">
@@ -169,6 +172,9 @@
       <p>Kept on this machine in data/songs.db. Nothing is written to Spotify unless you press Push to Spotify or ask the agent to.</p>
     </footer>
   </div>
+
+  <!-- One song record for the whole app: opened from any list, answer, play or removed song. -->
+  <aside id="song-panel" class="hidden" aria-label="Song"></aside>
 
   <div id="audio-player" class="hidden">
     <div class="player-controls">

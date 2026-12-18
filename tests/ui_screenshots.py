@@ -97,33 +97,67 @@ with sync_playwright() as pw:
         page.wait_for_timeout(200)
         page.screenshot(path=str(path))
 
+    # Shots follow what he comes to do, in this order:
+    #   f = first open (Today)        a = did I lose anything, and get it back
+    #   b = what did I like and when  c = ask, wait, read the answer, go to a song from it
+    #   d = find a song, note a moment in it        e = what have I been playing
     for width, size in ((390, "phone"), (1400, "laptop")):
         for theme in ("light", "dark"):
             tag = f"{size}-{theme}"
             src = f"{a.base}/ fixture copy of the archive, {width}px, {theme}"
 
-            ctx, page = new_page(width, theme)
+            def snap(page, name, what, full=False):
+                settle(page)
+                p = out / f"{name}-{tag}.png"
+                whole(page, p) if full else page.screenshot(path=str(p))
+                stamp(p, f"{what}, {src}")
+
+            ctx, page = new_page(width, theme, tab="today")
             page.goto(a.base + "/")
-            expect(page.locator(".lib-row").first).to_be_visible(timeout=10000)
-            assert page.locator(".lib-row").count() > 1000, "the library shot must be the real-sized library"
-            settle(page)
-            p = out / f"library-{tag}.png"
-            page.screenshot(path=str(p)); stamp(p, f"Library ({page.locator('.lib-row').count()} songs), {src}")
-            page.locator(".year-bar:not([disabled])").nth(2).tap()   # jump to a year by finger
-            settle(page)
-            p = out / f"library-year-jump-{tag}.png"
-            page.screenshot(path=str(p)); stamp(p, f"Library after tapping a year bar, {src}")
+            expect(page.locator("#today-view .guard")).to_be_visible(timeout=10000)
+            snap(page, "f1-today-with-simulated-removals", f"Today, first open, {len(removed)} SIMULATED removals", full=True)
+            page.locator("#today-view .guard [data-goto=removed]").tap()             # path a: one tap from Today
+            expect(page.locator(".removed-card")).to_have_count(len(removed), timeout=10000)
+            expect(page.locator(".removed-card").first.locator("a", has_text="Find it again on Spotify")).to_be_visible()
+            page.locator(".checks summary").tap()
+            snap(page, "a1-removed-simulated", f"Removed with {len(removed)} SIMULATED removals (not real removals)", full=True)
+            if with_notes:
+                page.set_viewport_size({"width": width, "height": 844 if width < 700 else 900})
+                page.locator(f'.removed-card[data-id="{with_notes["id"]}"] .open-record').tap()
+                expect(page.locator("#song-panel .fact-removed")).to_be_visible(timeout=5000)
+                snap(page, "a2-removed-song-record", f"Removed > its record ({with_notes['title']}, simulated removal)")
+                page.evaluate("document.querySelector('.notes-head').scrollIntoView()")
+                snap(page, "d2-song-notes", f"Song record scrolled to its FIXTURE notes ({with_notes['title']})")
             ctx.close()
 
-            if with_notes:
-                ctx, page = new_page(width, theme, open_song=with_notes["id"])
-                page.goto(a.base + "/")
-                expect(page.locator("#note-form")).to_be_visible(timeout=10000)
-                expect(page.locator(".note").first).to_be_visible()
+            if a.empty_base:
+                ctx, page = new_page(width, theme, tab="today")
+                page.goto(a.empty_base + "/")
+                expect(page.locator("#today-view .guard")).to_be_visible(timeout=10000)
                 settle(page)
-                p = out / f"song-notes-{tag}.png"
-                page.screenshot(path=str(p)); stamp(p, f"Song with FIXTURE notes ({with_notes['title']}, a simulated removal), {src}")
+                p = out / f"f0-today-real-{tag}.png"
+                whole(page, p); stamp(p, f"{a.empty_base}/ Today as it really is (read only), {width}px, {theme}")
+                page.locator("#today-view .guard [data-goto=removed]").tap()
+                expect(page.locator("#removed-view .watch")).to_be_visible(timeout=10000)
+                settle(page)
+                p = out / f"a0-removed-empty-real-{tag}.png"
+                whole(page, p); stamp(p, f"{a.empty_base}/ Removed as it really is today (read only), {width}px, {theme}")
                 ctx.close()
+
+            ctx, page = new_page(width, theme, tab="library")
+            page.goto(a.base + "/")
+            expect(page.locator("#lib-list .lib-row").first).to_be_visible(timeout=10000)
+            n = page.locator("#lib-list .lib-row").count()
+            assert n > 1000, "the library shot must be the real-sized library"
+            snap(page, "b1-library-log-of-likes", f"Library ({n} songs)")
+            page.locator(".year-bar:not([disabled])").nth(2).tap()                   # jump to a year by finger
+            snap(page, "b2-library-year-jump", "Library after tapping a year bar")
+            page.evaluate("window.scrollTo(0, 0)")
+            page.fill("#lib-search", "rasputin")                                     # path d: find one song, open it
+            page.locator("#lib-list .lib-row").first.tap()
+            expect(page.locator("#note-form")).to_be_visible(timeout=5000)
+            snap(page, "d1-search-song-note-form", "Library search > song record with the note form")
+            ctx.close()
 
             if prompt_pl:
                 ctx, page = new_page(width, theme, tab="ask")
@@ -133,53 +167,24 @@ with sync_playwright() as pw:
                 page.click("#ask-btn")
                 expect(page.locator(".agent-wait .wait-clock")).to_be_visible()
                 page.wait_for_timeout(2200)
-                p = out / f"ask-waiting-{tag}.png"
+                p = out / f"c1-ask-waiting-{tag}.png"
                 page.screenshot(path=str(p)); stamp(p, f"Ask while waiting (no agent called: a saved answer is replayed after a delay in the browser), {src}")
                 expect(page.locator("#ask-result .playlist")).to_be_visible(timeout=10000)
                 if (prompt_pl.get("criteria") or {}).get("outside_library"):
                     expect(page.locator("#ask-result .outside li").first).to_be_visible()
-                settle(page)
-                p = out / f"ask-result-{tag}.png"
-                whole(page, p); stamp(p, f"Ask, replay of saved playlist {prompt_pl['id']} with outside-library suggestions, {src}")
+                snap(page, "c2-ask-answer", f"Ask, replay of saved playlist {prompt_pl['id']} with outside-library suggestions, earlier answers below", full=True)
+                page.set_viewport_size({"width": width, "height": 844 if width < 700 else 900})
+                page.locator("#ask-result .pl-items li").first.tap()
+                expect(page.locator("#song-panel .in-lists")).to_be_visible(timeout=5000)
+                snap(page, "c3-ask-song-from-answer", "A song opened from the answer; its record names the answer")
                 ctx.close()
 
-            ctx, page = new_page(width, theme, tab="auto")
+            ctx, page = new_page(width, theme, tab="listening")
             page.goto(a.base + "/")
+            expect(page.locator("#recent-plays .lib-row").first).to_be_visible(timeout=10000)
             expect(page.locator("#auto-clusters .playlist").first).to_be_visible(timeout=10000)
-            page.locator("#auto-clusters .playlist summary").first.tap()
-            settle(page)
-            p = out / f"automatic-{tag}.png"
-            page.screenshot(path=str(p)); stamp(p, f"Automatic, groups before naming, first one opened, {src}")
+            snap(page, "e1-listening", "Listening: latest plays, then groups, then saved groups", full=True)
             ctx.close()
-
-            ctx, page = new_page(width, theme, tab="saved")
-            page.goto(a.base + "/")
-            expect(page.locator("#saved-list details summary").first).to_be_visible(timeout=10000)
-            page.locator("#saved-list details summary").first.tap()
-            settle(page)
-            p = out / f"playlists-{tag}.png"
-            page.screenshot(path=str(p)); stamp(p, f"Playlists, first one opened, {src}")
-            ctx.close()
-
-            ctx, page = new_page(width, theme, tab="removed")
-            page.goto(a.base + "/")
-            expect(page.locator(".removed-card")).to_have_count(len(removed), timeout=10000)
-            expect(page.locator(".removed-card").first).to_contain_text("Noticed")
-            expect(page.locator(".removed-card").first.locator("a", has_text="Find it again on Spotify")).to_be_visible()
-            page.locator(".checks summary").tap()
-            settle(page)
-            p = out / f"removed-simulated-{tag}.png"
-            whole(page, p); stamp(p, f"Removed with {len(removed)} SIMULATED removals (fixture copy, not real removals), {src}")
-            ctx.close()
-
-            if a.empty_base:
-                ctx, page = new_page(width, theme, tab="removed")
-                page.goto(a.empty_base + "/")
-                expect(page.locator("#removed-view .watch")).to_be_visible(timeout=10000)
-                settle(page)
-                p = out / f"removed-empty-{tag}.png"
-                whole(page, p); stamp(p, f"{a.empty_base}/ Removed as it really is today (read only), {width}px, {theme}")
-                ctx.close()
 
     b.close()
     if errors:

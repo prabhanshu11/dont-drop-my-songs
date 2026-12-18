@@ -1,5 +1,6 @@
-// Archive UI: the library as a timeline of likes, songs removed from Spotify but remembered here,
-// the agent prompt, automatic groups, saved playlists. Talks only to this server's /api routes.
+// Archive UI, arranged by what he comes to do: Today (what changed), Library (the log of likes),
+// Removed (gone from Spotify, remembered here), Ask (the agent and its answers), Listening (plays
+// and the groups in them). One song record opens from every list. Talks only to this server's /api routes.
 // Typed text is sacred: every editor autosaves to localStorage on each keystroke, is restored
 // after a reload, and is cleared only after the server confirms the save. Nothing here
 // re-renders an editor that holds unsaved text except his own navigation (the draft follows).
@@ -66,28 +67,58 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   // ---- sections ----
-  const TABS = ['library', 'removed', 'ask', 'auto', 'saved', 'spotify'];
+  // Today is the landing view. A reload within half an hour comes back to where he was (a typed
+  // prompt or an open answer stays in front of him); after that the app opens on Today again.
+  const TABS = ['today', 'library', 'removed', 'ask', 'listening', 'spotify'];
+  const OLD_TABS = { auto: 'listening', saved: 'ask' };
   $$('.archive-tab').forEach(t => t.addEventListener('click', () => showTab(t.dataset.atab)));
   function showTab(name) {
-    if (!TABS.includes(name)) name = 'library';
+    name = OLD_TABS[name] || name;
+    if (!TABS.includes(name)) name = 'today';
     $$('.archive-tab').forEach(x => { const on = x.dataset.atab === name; x.classList.toggle('active', on); x.setAttribute('aria-current', on ? 'page' : 'false'); });
     $$('.atab-content').forEach(x => x.classList.toggle('active', x.id === `atab-${name}`));
     localStorage.setItem('ddms-tab', name);
-    if (name !== 'library') window.scrollTo(0, 0);
+    localStorage.setItem('ddms-tab-at', String(Date.now()));
+    window.scrollTo(0, 0);
+    if (name === 'today') loadToday();
     if (name === 'removed') loadRemoved();
-    if (name === 'auto') loadClusters();
-    if (name === 'saved') loadSaved();
+    if (name === 'ask') loadEarlier();
+    if (name === 'listening') loadListening();
     if (name === 'spotify') loadSpotifyState();
   }
-  document.addEventListener('click', e => { const g = e.target.closest('[data-goto]'); if (g) showTab(g.dataset.goto); });
+  // Links that work the same everywhere: a song row opens that song's record, a "go to" button
+  // changes section, a playlist name opens that playlist where it lives.
+  document.addEventListener('click', e => {
+    const g = e.target.closest('[data-goto]');
+    if (g) return showTab(g.dataset.goto);
+    const pl = e.target.closest('[data-open-playlist]');
+    if (pl) return openPlaylist(pl.dataset.openPlaylist, pl.dataset.kind);
+    const r = e.target.closest('[data-song]');
+    if (r && !e.target.closest('a, button')) openPanel(r.dataset.song);
+  });
+  document.addEventListener('keydown', e => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const r = e.target.matches && e.target.matches('[data-song]') ? e.target : null;
+    if (r) { e.preventDefault(); openPanel(r.dataset.song); }
+  });
+  // When he last opened the app, for "since you last looked" on Today. A visit lasts six hours.
+  let prevVisit = Number(localStorage.getItem('ddms-prev-visit')) || 0;
+  (function markVisit() {
+    const cur = Number(localStorage.getItem('ddms-visit')) || 0;
+    if (!cur || Date.now() - cur > 6 * 3600e3) {
+      if (cur) { prevVisit = cur; localStorage.setItem('ddms-prev-visit', String(cur)); }
+      localStorage.setItem('ddms-visit', String(Date.now()));
+    }
+  })();
 
-  // ---- library ----
+  // ---- library: the log of likes ----
   let library = [];
   let listening = {};
   let removedInfo = new Map();     // song id -> removal facts, from /api/removed
   let watch = null;
   let openSong = null;
   let filter = 'all';
+  let libraryReady = null;
   const skeleton = n => `<div class="skeleton-rows" aria-hidden="true">${'<span></span>'.repeat(n)}</div>`;
 
   async function loadLibrary() {
@@ -100,7 +131,6 @@ document.addEventListener('DOMContentLoaded', () => {
     $('#lib-count').textContent = num(d.total);
     $('#lib-total').textContent = num(d.total);
     $('#count-all').textContent = num(d.total);
-    $('#count-played').textContent = num(library.filter(s => s.plays).length);
     $('#count-notes').textContent = num(library.filter(s => s.note_count).length);
     $('#lib-span').textContent = liked.length
       ? `First like ${date(liked[0])}. Newest ${date(liked[liked.length - 1])}. Each one with the moment you liked it.`
@@ -119,63 +149,47 @@ document.addEventListener('DOMContentLoaded', () => {
   function emptyLibrary(q) {
     if (q) return `<div class="empty"><h2>No kept song matches "${esc(q)}"</h2><p>Search looks at title, artist and album.</p></div>`;
     if (filter === 'notes') return '<div class="empty"><h2>No notes yet</h2><p>Open a song and write what it means to you, or mark a moment in the track. The agent reads your notes when you ask it for songs.</p></div>';
-    if (filter === 'played') return '<div class="empty"><h2>No plays recorded yet</h2><p>Plays come from the Spotify app on this laptop and from Spotify\'s recently-played list, read every 30 minutes.</p></div>';
     return '<div class="empty"><h2>Nothing kept yet</h2><p>Songs arrive two ways: plays in the Spotify app on this laptop (read every 30 minutes), and your liked songs once Spotify is connected.</p><button type="button" class="btn" data-goto="spotify">Connect Spotify</button></div>';
   }
 
+  // One song row for every list in the app. Tapping it anywhere opens that song's record.
   const ROW_H = 64;
-  function rowHtml(s, played) {
+  function songRow(s, meta) {
     const rm = removedInfo.has(s.id);
-    return `<div class="lib-row${openSong === s.id ? ' selected' : ''}${rm ? ' is-removed' : ''}" data-id="${esc(s.id)}" role="button" tabindex="0">
+    return `<div class="lib-row${openSong === s.id ? ' selected' : ''}${rm ? ' is-removed' : ''}" data-song="${esc(s.id)}" role="button" tabindex="0">
       ${art(s)}
       <div class="lib-main"><div class="lib-title">${esc(s.title)}</div>
         <div class="lib-artist">${rm ? '<span class="tag tag-kept">Removed, kept here</span> ' : ''}${s.note_count ? `<span class="tag">${plural(s.note_count, 'note')}</span> ` : ''}${esc(s.artist || 'Unknown artist')}</div></div>
       <div class="lib-album">${esc(s.album || '')}</div>
-      <div class="lib-meta">${played
-        ? `<span>${plural(s.plays, 'play')}</span><span>last ${esc(day(s.last_played))}</span>`
-        : (s.liked_added_at ? `<span>${esc(day(s.liked_added_at))}</span><span>${esc(hm(s.liked_added_at))}</span>` : `<span>${s.plays ? plural(s.plays, 'play') : ''}</span><span>no like date</span>`)}</div>
+      <div class="lib-meta">${meta}</div>
     </div>`;
   }
+  const likeMeta = s => (s.liked_added_at ? `<span>${esc(day(s.liked_added_at))}</span><span>${esc(hm(s.liked_added_at))}</span>` : `<span>${s.plays ? plural(s.plays, 'play') : ''}</span><span>no like date</span>`);
 
   function renderLibrary() {
     const q = $('#lib-search').value.trim().toLowerCase();
-    const played = filter === 'played';
-    let rows = library.filter(s =>
-      (!q || `${s.title} ${s.artist} ${s.album}`.toLowerCase().includes(q)) &&
-      (filter === 'all' || (played && s.plays) || (filter === 'notes' && s.note_count)));
-    const first = listening.first;
-    $('#listening-banner').innerHTML = played
-      ? (listening.events
-        ? `<b>Listening history is thin.</b> It starts on ${esc(date(first))}: <b>${num(listening.events)}</b> plays of <b>${num(listening.songs)}</b> songs on <b>${plural(listening.days, 'day')}</b>. Anything you played before that is not recorded here.`
-        : 'No listening history yet.')
-      : '';
-    let html = '';
-    const years = new Map();
-    if (played) {
-      rows = [...rows].sort((a, b) => String(b.last_played).localeCompare(String(a.last_played)));
-      html = rows.length ? `<section class="month"><h3 class="group"><span>Most recently played first</span><span class="count">${num(rows.length)}</span></h3>${rows.map(s => rowHtml(s, true)).join('')}</section>` : '';
-    } else {
-      // A timeline of likes: newest first, grouped by year, then month. Songs known only from plays come last.
-      rows = [...rows].sort((a, b) => String(b.liked_added_at || '').localeCompare(String(a.liked_added_at || '')));
-      const groups = [];
-      for (const s of rows) {
-        const d = s.liked_added_at ? new Date(s.liked_added_at) : null;
-        const y = d ? d.getFullYear() : 0, key = d ? `${y}-${d.getMonth()}` : 'none';
-        if (!groups.length || groups[groups.length - 1].key !== key) groups.push({ key, y, label: d ? d.toLocaleDateString('en-GB', { month: 'long' }) : 'Seen in plays, never liked', rows: [] });
-        groups[groups.length - 1].rows.push(s);
-        if (y) years.set(y, (years.get(y) || 0) + 1);
+    // A timeline of likes: newest first, grouped by year, then month. Songs known only from plays come last.
+    const rows = library.filter(s =>
+      (!q || `${s.title} ${s.artist} ${s.album}`.toLowerCase().includes(q)) && (filter === 'all' || (filter === 'notes' && s.note_count)))
+      .sort((a, b) => String(b.liked_added_at || '').localeCompare(String(a.liked_added_at || '')));
+    const years = new Map(), groups = [];
+    for (const s of rows) {
+      const d = s.liked_added_at ? new Date(s.liked_added_at) : null;
+      const y = d ? d.getFullYear() : 0, key = d ? `${y}-${d.getMonth()}` : 'none';
+      if (!groups.length || groups[groups.length - 1].key !== key) groups.push({ key, y, label: d ? d.toLocaleDateString('en-GB', { month: 'long' }) : 'Seen in plays, never liked', rows: [] });
+      groups[groups.length - 1].rows.push(s);
+      if (y) years.set(y, (years.get(y) || 0) + 1);
+    }
+    let html = '', year = null;
+    for (const g of groups) {
+      if (g.y !== year) {
+        year = g.y;
+        html += `<h2 class="year" id="year-${g.y || 'none'}">${g.y ? `<span class="year-n">${g.y}</span><span class="year-c">${plural(years.get(g.y), 'song')} liked</span>` : '<span class="year-n small">No like date</span>'}</h2>`;
       }
-      let year = null;
-      for (const g of groups) {
-        if (g.y !== year) {
-          year = g.y;
-          html += `<h2 class="year" id="year-${g.y || 'none'}">${g.y ? `<span class="year-n">${g.y}</span><span class="year-c">${plural(years.get(g.y), 'song')} liked</span>` : '<span class="year-n small">No like date</span>'}</h2>`;
-        }
-        html += `<section class="month" style="contain-intrinsic-size:auto ${g.rows.length * ROW_H + 44}px"><h3 class="group"><span>${esc(g.label)}${g.y ? ` ${g.y}` : ''}</span><span class="count">${num(g.rows.length)}</span></h3>${g.rows.map(s => rowHtml(s, false)).join('')}</section>`;
-      }
+      html += `<section class="month" style="contain-intrinsic-size:auto ${g.rows.length * ROW_H + 44}px"><h3 class="group"><span>${esc(g.label)}${g.y ? ` ${g.y}` : ''}</span><span class="count">${num(g.rows.length)}</span></h3>${g.rows.map(s => songRow(s, likeMeta(s))).join('')}</section>`;
     }
     $('#lib-list').innerHTML = rows.length ? html : emptyLibrary(q);
-    paintYears(played ? new Map() : years);
+    paintYears(years);
   }
 
   // The shape of the archive: one bar per year of likes. Tap a year to jump to it.
@@ -205,19 +219,66 @@ document.addEventListener('DOMContentLoaded', () => {
     $$('.chip[data-filter]').forEach(x => x.setAttribute('aria-pressed', String(x === c)));
     renderLibrary();
   }));
-  $('#lib-list').addEventListener('click', e => { const r = e.target.closest('.lib-row'); if (r) openPanel(r.dataset.id); });
-  $('#lib-list').addEventListener('keydown', e => { const r = e.target.closest('.lib-row'); if (r && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); openPanel(r.dataset.id); } });
-  const markSelected = () => $$('#lib-list .lib-row').forEach(r => r.classList.toggle('selected', r.dataset.id === openSong));
+  const markSelected = () => $$('[data-song]').forEach(r => r.classList.toggle('selected', r.dataset.song === openSong));
 
-  // ---- song panel + notes ----
-  const IDLE = '<div class="empty"><h2>Pick a song</h2><p>When you liked it, every play this archive knows of, and your notes open here. A note can sit at a moment in the track, like 0:45, or be about the whole song.</p></div>';
+  // ---- today: what changed, without a tap ----
+  async function loadToday() {
+    const el = $('#today-view');
+    if (!el.children.length) el.innerHTML = skeleton(6);
+    try { await libraryReady; } catch { return; }
+    const [rec, pls] = await Promise.all([api('/api/listening/recent?limit=6').catch(() => ({ plays: [] })), api('/api/playlists').catch(() => [])]);
+    const w = watch ? watch.watch : { checks: 0 }, removed = watch ? watch.removed : [];
+    const liked = library.filter(s => s.liked_added_at).sort((a, b) => String(b.liked_added_at).localeCompare(String(a.liked_added_at)));
+    const since = t => liked.filter(s => new Date(s.liked_added_at) > t).length;
+    const now = new Date(), week = since(now - 7 * 864e5), month = since(new Date(now.getFullYear(), now.getMonth(), 1));
+    const plays = [...rec.plays].sort((a, b) => new Date(b.played_at) - new Date(a.played_at)).slice(0, 5);
+    const answer = pls.find(p => p.kind === 'prompt');
+    el.innerHTML = `<div class="today">
+      <div class="today-col">
+        <section class="today-block guard${removed.length ? ' has-removed' : ''}">
+          <h2 class="figure small">${removed.length ? `${num(removed.length)} removed from your likes` : 'Nothing removed'}</h2>
+          <p class="lede">${w.checks ? `${removed.length ? 'Still kept here. ' : ''}Last check of your Spotify likes ${esc(ago(w.last_check))}. ${num(w.guarding)} songs guarded since ${esc(date(w.since))}.` : 'Not watching yet: no check of your Spotify likes has been made.'}</p>
+          ${removed.slice(0, 3).map(r => songRow(r, `<span>noticed</span><span>${esc(day(r.noticed_at))}</span>`)).join('')}
+          <p class="row"><button type="button" class="btn${removed.length ? ' btn-primary' : ''}" data-goto="removed">${removed.length ? 'See them and get them back' : (w.checks ? 'How the watch works' : 'Start watching')}</button></p>
+        </section>
+        <section class="today-block">
+          <h2 class="sec-title">Newly liked</h2>
+          <p class="hint">${liked.length ? `${num(week)} in the last 7 days, ${num(month)} this month${prevVisit ? `, ${num(since(prevVisit))} since you last opened this on ${esc(when(prevVisit))}` : ''}. Likes are read from Spotify at each check.` : 'No likes with a date yet.'}</p>
+          ${liked.slice(0, 7).map(s => songRow(s, likeMeta(s))).join('')}
+          <p class="row"><button type="button" class="btn" data-goto="library">The whole log, ${num(library.length)} songs</button></p>
+        </section>
+      </div>
+      <div class="today-col">
+        <section class="today-block">
+          <h2 class="sec-title">Lately played</h2>
+          ${plays.length ? plays.map(p => songRow(p, `<span>${esc(day(p.played_at))}</span><span>${esc(hm(p.played_at))}</span>`)).join('') : '<p class="hint">No plays recorded yet.</p>'}
+          <p class="row"><button type="button" class="btn" data-goto="listening">All plays and the groups in them</button></p>
+        </section>
+        <section class="today-block">
+          <h2 class="sec-title">Ask</h2>
+          <p class="hint">Ask the agent for songs or about your library. It reads this archive, your Spotify and the web.</p>
+          ${answer ? `<button type="button" class="btn link-row" data-open-playlist="${answer.id}" data-kind="prompt"><span>Last answer</span><b>${esc(answer.name)}</b><span>${esc(day(answer.created_at))}</span></button>` : ''}
+          <p class="row"><button type="button" class="btn btn-primary" data-goto="ask">Ask something</button></p>
+        </section>
+      </div></div>`;
+  }
+
+  // ---- the song record + notes: one drawer for the whole app ----
   function closePanel() {
-    $('#song-panel').classList.add('idle');
-    $('#song-panel').innerHTML = IDLE;
+    $('#song-panel').classList.add('hidden');
+    $('#song-panel').innerHTML = '';
     document.body.classList.remove('panel-open');
     openSong = null;
     localStorage.removeItem('ddms-open-song');
     markSelected();
+  }
+  // From a song (or Today) to a saved answer or group: go to where it lives and unfold it.
+  async function openPlaylist(id, kind) {
+    if (window.innerWidth < 1100) closePanel();
+    showTab(kind === 'prompt' ? 'ask' : 'listening');
+    await (kind === 'prompt' ? loadEarlier() : loadSaved());
+    const d = document.querySelector(`.fold-list details.playlist[data-id="${id}"]`);
+    if (d) { d.open = true; d.scrollIntoView({ block: 'start' }); }
   }
   const byMoment = (a, b) => (a.track_pos_s == null) - (b.track_pos_s == null) || (a.track_pos_s ?? 0) - (b.track_pos_s ?? 0) || String(a.created_at).localeCompare(String(b.created_at));
   const noticedText = r => `Noticed between the check of ${when(r.last_present_at)} and the check of ${when(r.noticed_at)}`;
@@ -236,7 +297,7 @@ document.addEventListener('DOMContentLoaded', () => {
       : s.in_liked ? `In your likes at the last check${watch && watch.watch.last_check ? `, ${esc(when(watch.watch.last_check))}` : ''}.`
         : 'Not among your liked songs. It is here because you played it.';
     const p = $('#song-panel');
-    p.classList.remove('idle');
+    p.classList.remove('hidden');
     p.scrollTop = 0;
     document.body.classList.add('panel-open');
     p.innerHTML = `
@@ -252,6 +313,7 @@ document.addEventListener('DOMContentLoaded', () => {
         ${dur ? `<div><dt>Length</dt><dd><span>${mmss(dur)}</span></dd></div>` : ''}
       </dl>
       ${rm ? `<p class="row"><a class="btn" href="${esc(spotifySearch(s.title, s.artist))}" target="_blank" rel="noopener">Find it again on Spotify</a></p>` : ''}
+      ${d.playlists && d.playlists.length ? `<div class="in-lists"><h3>Picked in</h3>${d.playlists.map(x => `<button type="button" class="btn" data-open-playlist="${x.id}" data-kind="${esc(x.kind)}">${esc(x.name)}</button>`).join('')}</div>` : ''}
       ${d.plays.length > 1 ? `<details class="plays"><summary>Every play</summary><ol>${d.plays.map(x => `<li>${esc(when(x.played_at))}${x.listened_s != null ? `, listened ${mmss(x.listened_s)}` : ''}</li>`).join('')}</ol></details>` : ''}
       <form id="note-form" class="note-form">
         <label for="note-body" class="field-label">New note</label>
@@ -407,7 +469,6 @@ document.addEventListener('DOMContentLoaded', () => {
   $('#removed-view').addEventListener('click', e => {
     const b = e.target.closest('.open-record');
     if (!b) return;
-    showTab('library');
     openPanel(b.closest('.removed-card').dataset.id);
   });
 
@@ -431,7 +492,7 @@ document.addEventListener('DOMContentLoaded', () => {
       <p class="pl-meta">${p.kind === 'prompt' ? `You asked: "${esc(p.prompt)}"` : `From ${esc(clusterLabel(p.cluster_key))}`}</p>
       ${changes.length ? `<section class="changes"><h3>Changed on Spotify <span class="count">${changes.length}</span></h3><p class="hint">The agent did this because the prompt asked for it.</p><ul>${changes.map(x => `<li>${esc(x)}</li>`).join('')}</ul></section>` : ''}
       ${p.items && p.items.length ? `<h3 class="pl-sub">From your library <span class="count">${p.items.length}</span></h3>
-        <ol class="pl-items">${p.items.map(i => `<li>${art(i)}<span class="pl-song"><b>${esc(i.title)}</b> <span class="pl-artist">${esc(i.artist || '')}</span></span>${i.reason ? `<span class="pl-reason">${esc(i.reason)}</span>` : ''}</li>`).join('')}</ol>` : (p.items ? '<p class="hint">No song from your library fits this.</p>' : '')}
+        <ol class="pl-items">${p.items.map(i => `<li data-song="${esc(i.id)}" role="button" tabindex="0">${art(i)}<span class="pl-song"><b>${esc(i.title)}</b> <span class="pl-artist">${esc(i.artist || '')}</span></span>${i.reason ? `<span class="pl-reason">${esc(i.reason)}</span>` : ''}</li>`).join('')}</ol>` : (p.items ? '<p class="hint">No song from your library fits this.</p>' : '')}
       ${outside.length ? `<section class="outside"><h3 class="pl-sub">Not in your library <span class="count">${outside.length}</span></h3>
         <p class="hint">Suggested by the agent from Spotify or the web. Nothing was added anywhere.</p>
         <ul>${outside.map(o => `<li><span class="pl-song"><b>${esc(o.title)}</b> <span class="pl-artist">${esc(o.artist || '')}</span></span><span class="pl-reason">${esc(o.why || '')}</span>
@@ -466,7 +527,7 @@ document.addEventListener('DOMContentLoaded', () => {
   // ---- ask the agent ----
   // The wait is honest: the agent reports nothing until it is done, so the only live thing shown
   // is the clock. A request that is still running survives a reload: the page remembers when it
-  // was sent and looks for the answer under Playlists.
+  // was sent and looks for the answer among the saved ones.
   const askPrompt = $('#ask-prompt'), askMax = $('#ask-max'), askStatus = $('#ask-status'), askBtn = $('#ask-btn');
   const PENDING = 'ddms-ask-pending', AGENT_LIMIT_MS = 330000;
   if (bindDraft('ask', { prompt: askPrompt, max: askMax }, askStatus) && askPrompt.value) askStatus.textContent = 'Draft restored';
@@ -483,7 +544,7 @@ document.addEventListener('DOMContentLoaded', () => {
       <div class="wait-main"><p><b>The agent is working</b> on "${esc(prompt.length > 140 ? `${prompt.slice(0, 140)}...` : prompt)}"</p>
       <p class="hint">Sent ${esc(new Date(t0).toLocaleTimeString('en-GB'))}. It reads the archive, may call your Spotify and search the web, and says nothing until it is finished, so the clock is the only thing to show. Usually 15 to 60 seconds; it is stopped after 5 minutes.</p>
       <p class="hint wait-late hidden"><b>Longer than usual.</b> It is still running.</p>
-      <p class="hint">You can leave this page. The answer is saved under Playlists either way.</p></div>
+      <p class="hint">You can leave this page. The answer is kept under Earlier answers either way.</p></div>
       <div class="wait-bar" aria-hidden="true"><span></span></div></div>`;
     const tick = () => {
       const ms = Date.now() - t0, c = $('.wait-clock');
@@ -501,7 +562,8 @@ document.addEventListener('DOMContentLoaded', () => {
     clearInterval(waitTimer);
     localStorage.removeItem(PENDING);
     const out = ((p.criteria || {}).outside_library || []).length;
-    askStatus.textContent = `Answered and saved under Playlists${out ? `, with ${plural(out, 'suggestion')} from outside your library` : ''}.`;
+    loadEarlier();
+    askStatus.textContent = `Answered and kept below${out ? `, with ${plural(out, 'suggestion')} from outside your library` : ''}.`;
     $('#ask-result').innerHTML = playlistHtml(p);
     bindPush($('#ask-result'));
     askBtn.disabled = false;
@@ -533,7 +595,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!pend) return;
     if (Date.now() - pend.t0 > AGENT_LIMIT_MS) {
       localStorage.removeItem(PENDING);
-      askStatus.textContent = `The request sent at ${new Date(pend.t0).toLocaleTimeString('en-GB')} is over. If it finished, its answer is under Playlists.`;
+      askStatus.textContent = `The request sent at ${new Date(pend.t0).toLocaleTimeString('en-GB')} is over. If it finished, its answer is under Earlier answers.`;
       return;
     }
     showWaiting(pend.t0, pend.prompt);
@@ -541,12 +603,32 @@ document.addEventListener('DOMContentLoaded', () => {
       if (!localStorage.getItem(PENDING)) return clearInterval(poll);
       try {
         const hit = (await api('/api/playlists')).find(p => p.id > pend.lastId && p.kind === 'prompt' && p.prompt === pend.prompt.trim());
-        if (hit) { clearInterval(poll); showAnswer(await api(`/api/playlists/${hit.id}`)); } else if (Date.now() - pend.t0 > AGENT_LIMIT_MS) { clearInterval(poll); showFailure('no answer arrived within 5 minutes. Look under Playlists, or ask again.'); }
+        if (hit) { clearInterval(poll); showAnswer(await api(`/api/playlists/${hit.id}`)); } else if (Date.now() - pend.t0 > AGENT_LIMIT_MS) { clearInterval(poll); showFailure('no answer arrived within 5 minutes. Look under Earlier answers, or ask again.'); }
       } catch { /* server away for a moment: keep waiting */ }
     }, 4000);
   })();
 
-  // ---- automatic playlists ----
+  // ---- listening: the latest plays, the groups in them, the groups he saved ----
+  function loadListening() { loadRecent(); loadClusters(); loadSaved(); }
+  async function loadRecent() {
+    const el = $('#recent-plays');
+    if (!el.children.length) el.innerHTML = skeleton(4);
+    let d;
+    try { d = await api('/api/listening/recent?limit=60'); } catch (e) { el.innerHTML = `<p class="status is-error">${esc(e.message)}</p>`; return; }
+    const st = d.stats || {};
+    $('#listening-banner').innerHTML = st.events
+      ? `${st.days < 60 ? '<b>Listening history is thin.</b> ' : ''}It starts on ${esc(date(st.first))}: <b>${num(st.events)}</b> plays of <b>${num(st.songs)}</b> songs on <b>${plural(st.days, 'day')}</b>. Anything you played before that is not recorded here.`
+      : 'No plays recorded yet. They come from the Spotify app on this laptop and from Spotify\'s recently-played list, read every 30 minutes.';
+    const plays = [...d.plays].sort((a, b) => new Date(b.played_at) - new Date(a.played_at));
+    let html = '', cur = null;
+    const dayName = ts => new Date(ts).toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' });
+    for (const p of plays) {
+      const k = dayName(p.played_at);
+      if (k !== cur) { cur = k; html += `<h3 class="group static"><span>${esc(k)}</span><span class="count">${plays.filter(x => dayName(x.played_at) === k).length}</span></h3>`; }
+      html += songRow(p, `<span>${esc(hm(p.played_at))}</span><span>${p.listened_s != null ? `for ${mmss(p.listened_s)}` : ''}</span>`);
+    }
+    el.innerHTML = html + (st.events > plays.length ? `<p class="hint">The latest ${plays.length} of ${num(st.events)} plays.</p>` : '');
+  }
   const cap = t => String(t || '').replace(/^./, c => c.toUpperCase());
   const plain = t => cap(String(t || '').replace(/>=\s*/g, 'at least ').replace(/<=\s*/g, 'at most '));
   const clusterTitle = c => (c.type === 'time' ? cap(c.criteria.daypart || c.key) : c.type === 'session' ? `Sitting, ${c.criteria.local_start || c.key}` : c.key);
@@ -563,7 +645,7 @@ document.addEventListener('DOMContentLoaded', () => {
       <summary><span class="pl-name">${esc(clusterTitle(c))}</span>
         <span class="pl-sum">${plural(c.songs.length, 'song')}${thin ? ' <span class="tag tag-thin">Thin data, read lightly</span>' : ''}</span></summary>
       <p class="pl-meta">${esc(plain(c.criteria.rule))}${c.type === 'session' && c.criteria.day_type ? `, ${esc(c.criteria.day_type)} ${esc(c.criteria.daypart || '')}` : ''}</p>
-      <ol class="pl-items plain">${c.songs.map(x => `<li><span class="pl-song"><b>${esc(x.title)}</b> <span class="pl-artist">${esc(x.artist || '')}</span></span></li>`).join('')}</ol></details>`;
+      <ol class="pl-items plain">${c.songs.map(x => `<li data-song="${esc(x.song_id)}" role="button" tabindex="0"><span class="pl-song"><b>${esc(x.title)}</b> <span class="pl-artist">${esc(x.artist || '')}</span></span></li>`).join('')}</ol></details>`;
     }).join('')
       || '<div class="empty"><h2>No groups yet</h2><p>Groups appear once there are plays to group. Plays from the Spotify app on this laptop are read every 30 minutes.</p></div>';
   }
@@ -577,21 +659,29 @@ document.addEventListener('DOMContentLoaded', () => {
       st.textContent = `Saved ${plural(r.playlists.length, 'playlist')} (named by ${r.named_by}).`;
       $('#auto-clusters').innerHTML = r.playlists.map(playlistHtml).join('');
       bindPush($('#auto-clusters'));
+      loadSaved();
     } catch (e) { st.textContent = `Failed: ${e.message}`; st.classList.add('is-error'); }
     btn.disabled = false;
   });
 
-  // ---- saved playlists ----
-  async function loadSaved() {
-    const open = new Set($$('#saved-list details[open]').map(d => d.dataset.id));
-    if (!$('#saved-list').children.length) $('#saved-list').innerHTML = skeleton(4);
-    const list = await api('/api/playlists');
+  // ---- saved answers (under Ask) and saved groups (under Listening) ----
+  async function foldList(el, keep, emptyHtml) {
+    const open = new Set($$('details[open]', el).map(d => d.dataset.id));
+    if (!el.children.length) el.innerHTML = skeleton(3);
+    const list = (await api('/api/playlists')).filter(keep);
     const full = await Promise.all(list.map(p => api(`/api/playlists/${p.id}`)));
-    $('#saved-count').textContent = full.length ? num(full.length) : '';
-    $('#saved-list').innerHTML = full.map(playlistFolded).join('')
-      || '<div class="empty"><h2>No playlists yet</h2><p>Ask for one in your own words, or save the automatic groups. Both end up here.</p><div class="row"><button type="button" class="btn" data-goto="ask">Ask the agent</button><button type="button" class="btn" data-goto="auto">See automatic groups</button></div></div>';
-    $$('#saved-list details').forEach(d => { if (open.has(d.dataset.id)) d.open = true; });
-    bindPush($('#saved-list'));
+    el.innerHTML = full.map(playlistFolded).join('') || emptyHtml;
+    $$('details', el).forEach(d => { if (open.has(d.dataset.id)) d.open = true; });
+    bindPush(el);
+    return full.length;
+  }
+  async function loadEarlier() {
+    const n = await foldList($('#ask-earlier'), p => p.kind === 'prompt', '<p class="hint">Nothing asked yet. Every answer is kept here.</p>');
+    $('#saved-count').textContent = n ? num(n) : '';
+  }
+  async function loadSaved() {
+    const n = await foldList($('#saved-list'), p => p.kind !== 'prompt', '<p class="hint">No saved groups yet. "Name and save as playlists" puts them here.</p>');
+    $('#auto-saved-count').textContent = n ? num(n) : '';
   }
 
   // ---- Spotify section: say honestly what is and is not connected ----
@@ -613,11 +703,17 @@ document.addEventListener('DOMContentLoaded', () => {
     } catch { if (el) el.textContent = ''; }
   }
 
-  $('#song-panel').innerHTML = IDLE;
-  loadLibrary().then(() => {
+  libraryReady = loadLibrary();
+  libraryReady.then(() => {
     const s = localStorage.getItem('ddms-open-song');
     if (s && library.some(x => x.id === s)) openPanel(s);
-  }).catch(e => { $('#lib-list').innerHTML = `<div class="empty"><h2>The library did not load</h2><p>${esc(e.message)}. Is the server running?</p></div>`; });
+  }).catch(e => {
+    const msg = `<div class="empty"><h2>The archive did not load</h2><p>${esc(e.message)}. Is the server running?</p></div>`;
+    $('#lib-list').innerHTML = msg;
+    $('#today-view').innerHTML = msg;
+  });
   // After a Spotify login the page comes back with a token in the hash: land on that section.
-  showTab(/access_token=|error=/.test(location.hash) ? 'spotify' : (localStorage.getItem('ddms-tab') || 'library'));
+  const lastTab = localStorage.getItem('ddms-tab'), lastAt = Number(localStorage.getItem('ddms-tab-at')) || 0;
+  const recent = !lastAt || Date.now() - lastAt < 30 * 60e3;
+  showTab(/access_token=|error=/.test(location.hash) ? 'spotify' : (lastTab && recent ? lastTab : 'today'));
 });

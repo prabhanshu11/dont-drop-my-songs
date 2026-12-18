@@ -139,3 +139,14 @@ test('removed songs: noticed between two checks, kept with notes, gone from the 
   assert.strictEqual(r.checks.find(k => k.id === s4.snapshotId).missing, 0);
   assert.deepStrictEqual(db.getDroppedSongs().map(x => x.id).filter(i => i.includes(':rm')), ['spotify:rmC'], 'the old endpoint agrees');
 });
+
+test('cross-links: a song knows the playlists it is in, recent plays come newest first with their song', () => {
+  const [a, b] = fx.SONGS;
+  const p = db.savePlaylist({ kind: 'prompt', name: 'Link test', prompt: 'x' }, [{ song_id: a.id, reason: 'r' }]);
+  assert.ok(db.getPlaylistsForSong(a.id).some(x => x.id === p.id && x.kind === 'prompt'));
+  assert.ok(!db.getPlaylistsForSong(b.id).some(x => x.id === p.id));
+  const plays = db.getRecentPlays(5);
+  assert.strictEqual(plays.length, 5);
+  assert.ok(plays[0].played_at >= plays[4].played_at, 'newest first');
+  assert.ok(plays[0].title && plays[0].id, 'each play carries its song');
+});
