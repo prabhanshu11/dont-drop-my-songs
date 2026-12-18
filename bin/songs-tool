@@ -1,0 +1,21 @@
+#!/usr/bin/env node
+// Command the playlist agent uses. It only talks to the app's own server on this machine,
+// which holds the Spotify login and enforces what is allowed.
+//   songs-tool sql "SELECT ..."                       read-only query on the archive
+//   songs-tool spotify GET "/v1/search?q=...&type=track"
+//   songs-tool spotify POST "/v1/me/playlists" '{"name":"...","public":false}'
+const [cmd, ...rest] = process.argv.slice(2);
+const base = process.env.SONGS_AGENT_URL || 'http://127.0.0.1:51912';
+const token = process.env.SONGS_AGENT_TOKEN || '';
+async function call(path, body) {
+  const r = await fetch(base + path, { method: 'POST', headers: { 'content-type': 'application/json', 'x-agent-token': token }, body: JSON.stringify(body) });
+  const t = await r.text();
+  console.log(t.length > 60000 ? t.slice(0, 60000) + '\n...[cut at 60000 characters; narrow the request]' : t);
+  process.exit(r.ok ? 0 : 1);
+}
+if (cmd === 'sql') call('/api/agent/sql', { sql: rest.join(' ') });
+else if (cmd === 'spotify') {
+  let body = null;
+  if (rest[2]) { try { body = JSON.parse(rest[2]); } catch (e) { console.error('third argument must be JSON'); process.exit(2); } }
+  call('/api/agent/spotify', { method: (rest[0] || 'GET').toUpperCase(), path: rest[1] || '', body });
+} else { console.error('usage: songs-tool sql "<SELECT>" | songs-tool spotify <GET|POST|PUT> "/v1/..." [json]'); process.exit(2); }

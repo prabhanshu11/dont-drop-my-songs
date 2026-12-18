@@ -509,6 +509,46 @@ app.post('/api/playlists/:id/push-spotify', wrap(async (req, res) => {
 try { console.log('local listening history import:', JSON.stringify(importLocalHistory())); } catch (e) { console.error('mpris import:', e.message); }
 
 // Start the server
+// ---------- tools for the playlist agent (agent.js) ----------
+// Only from this machine and only with the one-run token agent.js hands to its own child process.
+const agent = require('./agent');
+function agentOnly(req, res, next) {
+  const local = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress);
+  if (!local || !agent.checkToken(req.get('x-agent-token') || '')) return res.status(403).json({ error: 'agent tools are only available to a running playlist agent' });
+  next();
+}
+app.post('/api/agent/sql', agentOnly, wrap((req, res) => res.json(db.agentQuery(req.body.sql))));
+
+// What the agent may do on Spotify. Reads: anything. Writes: only creating and filling playlists.
+// Never DELETE, never his liked songs (the point of this app is not losing them), never follows, playback or account.
+const SPOTIFY_WRITE_OK = [
+  /^\/v1\/me\/playlists$/, /^\/v1\/users\/[^/]+\/playlists$/,
+  /^\/v1\/playlists\/[A-Za-z0-9]+$/, /^\/v1\/playlists\/[A-Za-z0-9]+\/(tracks|items)$/,
+];
+app.post('/api/agent/spotify', agentOnly, wrap(async (req, res) => {
+  const method = String(req.body.method || 'GET').toUpperCase();
+  const p = String(req.body.path || '');
+  if (!p.startsWith('/v1/') || p.includes('..') || /[\s#]/.test(p)) return res.status(400).json({ error: 'path must start with /v1/' });
+  const bare = p.split('?')[0];
+  if (method !== 'GET') {
+    if (!['POST', 'PUT'].includes(method) || !SPOTIFY_WRITE_OK.some(r => r.test(bare))) {
+      return res.status(403).json({ error: `refused: ${method} ${bare}. Only creating playlists and adding songs to them is allowed; liked songs can never be changed.` });
+    }
+    if (method === 'POST' && /\/playlists$/.test(bare) && req.body.body && req.body.body.public !== false) req.body.body.public = false; // new playlists are private
+  }
+  if (!latestRefreshToken) return res.status(409).json({ error: 'He has not logged in with Spotify in this app yet.' });
+  const access_token = await refreshAccessToken(latestRefreshToken);
+  if (!access_token) return res.status(409).json({ error: 'Spotify login expired: he needs to press Login with Spotify again.' });
+  try {
+    const r = await axios({ method, url: 'https://api.spotify.com' + p, data: method === 'GET' ? undefined : (req.body.body || {}),
+      headers: { Authorization: `Bearer ${access_token}`, 'Content-Type': 'application/json' }, timeout: 20000 });
+    if (method !== 'GET') console.log(`agent Spotify write: ${method} ${bare} -> ${r.status}`);
+    res.status(r.status).json(r.data || {});
+  } catch (e) {
+    res.status((e.response && e.response.status) || 502).json({ error: e.message, spotify: e.response && e.response.data });
+  }
+}));
+
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`Server is running on http://localhost:${PORT}`);
   console.log(`Scheduled job will run at midnight every day`);

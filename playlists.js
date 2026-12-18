@@ -63,7 +63,33 @@ const PICK_SCHEMA = {
   required: ['name', 'description', 'songs'],
 };
 
+// His prompt -> a saved playlist. Default: the playlist agent (agent.js), a Claude Code run with tools
+// (archive SQL, his Spotify, web search). SONGS_AGENT=0 or the fake test backend use the single call below.
 async function promptPlaylist(prompt, { maxSongs = 25 } = {}) {
+  const useAgent = process.env.SONGS_AGENT !== '0' && (process.env.LLM_BACKEND || 'claude-cli') === 'claude-cli';
+  if (!db.getLibrary().length) throw Object.assign(new Error('Your library is empty: log in with Spotify or import listening history first.'), { status: 400 });
+  if (useAgent) {
+    const r = await require('./agent').run({ prompt, maxSongs });
+    const seen = new Set(); const items = []; let dropped = 0;
+    for (const s of r.data.songs || []) {
+      if (!s.id || seen.has(s.id) || !db.getSong(s.id)) { dropped++; continue; }   // not in his library: never accepted
+      seen.add(s.id); items.push({ song_id: s.id, reason: s.reason });
+    }
+    const outside = r.data.outside_library || [];
+    const changes = r.data.spotify_changes || [];
+    let description = r.data.description || '';
+    if (outside.length) description += `\n\nNot in your library: ${outside.map(o => `${o.title} by ${o.artist} (${o.why})`).join('; ')}`;
+    if (changes.length) description += `\n\nDone on Spotify: ${changes.join('; ')}`;
+    return db.savePlaylist({
+      kind: 'prompt', name: r.data.name || prompt.slice(0, 60), description, prompt,
+      criteria: { agent: true, rejected_ids: dropped, cost_usd: r.cost_usd, turns: r.turns, outside_library: outside, spotify_changes: changes },
+      model: `claude-code-agent/${r.model}`,
+    }, items);
+  }
+  return promptPlaylistSingleCall(prompt, { maxSongs });
+}
+
+async function promptPlaylistSingleCall(prompt, { maxSongs = 25 } = {}) {
   const lib = compactLibrary();
   if (!lib.count) throw Object.assign(new Error('Your library is empty: log in with Spotify or import listening history first.'), { status: 400 });
   const system = 'You build playlists for one person strictly from HIS OWN library. You may only use ids that appear in the library list. Never invent songs. His notes on songs are the strongest signal of what a song means to him. Every line carries facts computed for you: when the song entered his library ("in library since ... = N years") and when he played it ("last played ... = N days ago", "played on: dates"). When his request has a condition about dates, age in the library or recent plays, apply it exactly from those fields: a song qualifies only if its own fields meet the condition. Release year, era or how old a song sounds is never a substitute for a field. A song with no play data has not been played as far as this archive knows. If no song meets the condition, return an empty list and say so in the description; if the data cannot answer the request, say exactly which field is missing.';

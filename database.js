@@ -139,10 +139,38 @@ function initializeDatabase(dbPath) {
       v TEXT
     );
   `);
+  // One row per song with the date facts worked out, for the playlist agent's read-only SQL.
+  conn().exec(`
+    DROP VIEW IF EXISTS library_facts;
+    CREATE VIEW library_facts AS
+    SELECT s.id, s.title, s.artist, s.album, s.source, s.url, s.duration_s,
+           s.liked_added_at AS liked_at,
+           ROUND((julianday('now') - julianday(s.liked_added_at)) / 365.25, 2) AS years_in_library,
+           s.in_liked AS still_liked_on_spotify,
+           (SELECT COUNT(*) FROM listen_events e WHERE e.song_id = s.id) AS plays,
+           (SELECT MAX(played_at) FROM listen_events e WHERE e.song_id = s.id) AS last_played,
+           CAST(julianday('now') - julianday((SELECT MAX(played_at) FROM listen_events e WHERE e.song_id = s.id)) AS INTEGER) AS days_since_last_play,
+           (SELECT COUNT(*) FROM notes n WHERE n.song_id = s.id) AS notes
+    FROM songs s;
+  `);
   console.log('Database initialized');
 }
 
 const now = () => moment().format();
+
+// Read-only SQL for the playlist agent: SELECT/WITH only, never the kv table (it holds his Spotify login).
+let roDb = null;
+function agentQuery(sql, limit = 300) {
+  const q = String(sql || '').trim().replace(/;+\s*$/, '');
+  if (!/^(select|with)\b/i.test(q)) throw Object.assign(new Error('Only SELECT / WITH queries are allowed.'), { status: 400 });
+  if (/\bkv\b/i.test(q) || q.includes(';')) throw Object.assign(new Error('That table is not available, and only one statement is allowed.'), { status: 400 });
+  if (!roDb) {
+    const p = process.env.SONGS_DB || path.join(__dirname, 'data', 'songs.db');
+    roDb = new DatabaseSync(p, { readOnly: true });
+  }
+  const rows = roDb.prepare(q).all();
+  return { rows: rows.slice(0, limit), total_rows: rows.length, truncated: rows.length > limit };
+}
 
 // ---------- songs ----------
 
@@ -374,6 +402,7 @@ function kvSet(k, v) {
 }
 
 module.exports = {
+  agentQuery,
   open, conn, initializeDatabase,
   upsertSong, songFromSpotifyTrack, getSong, getLibrary,
   saveSnapshot, getAllSnapshots, getTracksForSnapshot, getLatestSnapshot,
